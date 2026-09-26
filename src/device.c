@@ -189,12 +189,6 @@ static void rx_buffer_release(wg_device_t *dev, wg_rx_buffer_t *buf) {
     pthread_mutex_unlock(&dev->rx_buffer_pool_lock);
 }
 
-static void udp_recv_buffer_release(wg_device_t *dev, const uv_buf_t *buf) {
-    if (!buf || !buf->base)
-        return;
-    rx_buffer_release(dev, rx_buffer_from_data(buf->base));
-}
-
 /* Consumes sreq on every path; queued sends release it in udp_send_done. */
 static int udp_send_owned(wg_device_t *dev, const struct sockaddr *addr,
                           sa_family_t family, wg_udp_send_req_t *sreq, size_t len) {
@@ -902,14 +896,10 @@ static void on_udp_recv(uv_udp_t *handle,
 
     if (nread < 0) {
         wg_dbg(dev, "UDP recv error: %s", uv_strerror((int)nread));
-        udp_recv_buffer_release(dev, buf);
         return;
     }
-    if (nread == 0) {
-        udp_recv_buffer_release(dev, buf);
+    if (nread == 0 || !addr)
         return;
-    }
-    if (!addr) { udp_recv_buffer_release(dev, buf); return; }
 
     struct sockaddr_storage src;
     memset(&src, 0, sizeof(src));
@@ -928,7 +918,6 @@ static void on_udp_recv(uv_udp_t *handle,
 
     if (len < 4) {
         wg_dbg(dev, "UDP recv: short packet (%zu bytes) from %s", len, srcstr);
-        udp_recv_buffer_release(dev, buf);
         return;
     }
     uint32_t msg_type;
@@ -945,16 +934,14 @@ static void on_udp_recv(uv_udp_t *handle,
         wg_dbg(dev, "Unknown message type: %u from %s", msg_type, srcstr);
         break;
     }
-
-    udp_recv_buffer_release(dev, buf);
 }
 
 static void on_udp_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf) {
     (void)suggested_size;
     wg_device_t *dev = handle->data;
-    wg_rx_buffer_t *rxbuf = rx_buffer_acquire(dev);
-    buf->base = rxbuf ? (char *)rxbuf->data : NULL;
-    buf->len  = rxbuf ? WG_RX_BUFFER_SIZE : 0;
+    /* Device-owned storage is reused after libuv finishes the receive batch. */
+    buf->base = dev->udp_recv_buffer;
+    buf->len  = WG_UDP_RECV_BUFFER_SIZE;
 }
 
 /* ---- TUN poll callback ---- */
@@ -1057,7 +1044,7 @@ int device_start(wg_device_t *dev) {
     }
 
     /* Bind IPv4 UDP socket */
-    uv_udp_init(dev->loop, &dev->udp4);
+    uv_udp_init_ex(dev->loop, &dev->udp4, UV_UDP_RECVMMSG);
     dev->udp4.data = dev;
     {
         struct sockaddr_in b4;
@@ -1080,7 +1067,7 @@ int device_start(wg_device_t *dev) {
     }
 
     /* Bind IPv6 UDP socket (best-effort: skip if no IPv6 support) */
-    uv_udp_init(dev->loop, &dev->udp6);
+    uv_udp_init_ex(dev->loop, &dev->udp6, UV_UDP_RECVMMSG);
     dev->udp6.data = dev;
     {
         struct sockaddr_in6 b6;

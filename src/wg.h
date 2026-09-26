@@ -96,6 +96,8 @@ struct tcp_worker;
 #define WG_UDP_SEND_REQ_POOL_SIZE 512
 #define WG_RX_BUFFER_POOL_SIZE  512
 #define WG_RX_BUFFER_SIZE       (WG_MAX_MESSAGE_SIZE + 64)
+/* libuv recvmmsg uses one 64 KiB slot per datagram. */
+#define WG_UDP_RECV_BUFFER_SIZE (16 * 64 * 1024)
 
 typedef struct wg_tx_buffer {
     struct wg_tx_buffer *next;
@@ -284,6 +286,7 @@ typedef struct wg_device {
     uv_loop_t           *loop;
     uv_udp_t            udp4;   /* IPv4 socket */
     uv_udp_t            udp6;   /* IPv6 socket */
+    char                udp_recv_buffer[WG_UDP_RECV_BUFFER_SIZE];
     int                 udp6_active;  /* 1 if udp6 was successfully bound */
     uv_poll_t           tun_poll;
     uv_pipe_t           uapi_server;
