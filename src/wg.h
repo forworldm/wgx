@@ -61,6 +61,21 @@ static inline uint64_t wg_cpu_to_le64(uint64_t v) { return htole64(v); }
 static inline uint32_t wg_le32_to_cpu(uint32_t v) { return le32toh(v); }
 static inline uint64_t wg_le64_to_cpu(uint64_t v) { return le64toh(v); }
 
+/* Message type occupies the first byte; ClientID uses the three reserved bytes. */
+static inline uint8_t wg_get_message_type(uint32_t type_le) {
+    return (uint8_t)wg_le32_to_cpu(type_le);
+}
+
+static inline uint32_t wg_make_message_type(uint8_t type, const uint8_t client_id[3]) {
+    uint32_t value = type;
+    if (client_id) {
+        value |= (uint32_t)client_id[0] << 8;
+        value |= (uint32_t)client_id[1] << 16;
+        value |= (uint32_t)client_id[2] << 24;
+    }
+    return wg_cpu_to_le32(value);
+}
+
 /* Noise identifiers */
 #define NOISE_CONSTRUCTION  "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
 #define WG_IDENTIFIER       "WireGuard v1 zx2c4 Jason@zx2c4.com"
@@ -242,6 +257,7 @@ typedef struct wg_device {
     pthread_rwlock_t    identity_lock;
     uint8_t             private_key[WG_KEY_LEN];
     uint8_t             public_key[WG_KEY_LEN];
+    uint8_t             client_id[3];
 
     /* Peers */
     pthread_rwlock_t    peers_lock;

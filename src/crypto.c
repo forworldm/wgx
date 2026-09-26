@@ -124,6 +124,29 @@ void wg_blake2s128_mac(uint8_t out[WG_MAC_LEN],
     blake2s(out, WG_MAC_LEN, data, datalen, key, keylen);
 }
 
+int wg_msg_blake2s128_mac(uint8_t out[WG_MAC_LEN],
+                          const uint8_t *key, size_t keylen,
+                          const uint8_t *data, size_t datalen) {
+    if (datalen < sizeof(uint32_t))
+        return -1;
+    const uint8_t type[sizeof(uint32_t)] = {data[0], 0, 0, 0};
+    blake2s_state S;
+
+    int ret;
+    if (keylen > 0)
+        ret = blake2s_init_key(&S, WG_MAC_LEN, key, keylen);
+    else
+        ret = blake2s_init(&S, WG_MAC_LEN);
+    if (ret < 0)
+        return ret;
+
+    if (blake2s_update(&S, type, sizeof(type)) < 0)
+        return -1;
+    if (blake2s_update(&S, data + sizeof(type), datalen - sizeof(type)) < 0)
+        return -1;
+    return blake2s_final(&S, out, WG_MAC_LEN);
+}
+
 /* ---- HMAC-BLAKE2s-256 ----
  * HMAC with BLAKE2s-256 as the underlying hash.
  * BLAKE2s in keyed mode with a full-block key (padded) for ipad/opad.
