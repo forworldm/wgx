@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Minimal userspace TCP/IP stack for WireGuard SOCKS5 mode.
- * Sends/receives raw IPv4+TCP packets through the WireGuard tunnel.
+ * Sends/receives raw IPv4/IPv6+TCP packets through the WireGuard tunnel.
  */
 #pragma once
 #include <stdint.h>
@@ -21,6 +21,7 @@ typedef enum {
 } tcp_state_t;
 
 #define WG_TCP_MSS             1380  /* WG MTU 1420 - 20 IP - 20 TCP */
+#define WG_TCP_MSS_IPV6        1360  /* WG MTU 1420 - 40 IP - 20 TCP */
 #define WG_TCP_WINDOW          65535
 #define WG_TCP_WINDOW_SCALE    4
 #define WG_TCP_SENDBUF_INITIAL_SIZE (32 * 1024)
