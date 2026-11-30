@@ -3,6 +3,7 @@
  */
 #include "device.h"
 #include "tun.h"
+#include "tun_writer.h"
 #include "timers.h"
 #include "uapi.h"
 #if !defined(WGX_ANDROID) && !defined(WGX_WINDOWS)
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -26,6 +28,12 @@
 #include <sys/stat.h>
 
 #define WG_UDP_SOCKET_BUFFER_SIZE (4 * 1024 * 1024)
+
+/* TUN write batching: up to TUN_WRITE_BATCH_MAX decrypted packets are handed
+ * to the kernel by one io_uring submission, and the queue absorbs one burst
+ * (receive burst + retransmits) while a batch is in flight. */
+#define TUN_WRITE_BATCH_MAX 64u
+#define TUN_WRITE_QUEUE_LEN 256u
 
 /* ---- Logging ---- */
 void wg_log(wg_device_t *dev, int level, const char *fmt, ...) {
@@ -187,6 +195,61 @@ static void rx_buffer_release(wg_device_t *dev, wg_rx_buffer_t *buf) {
     buf->next = dev->rx_buffer_pool;
     dev->rx_buffer_pool = buf;
     pthread_mutex_unlock(&dev->rx_buffer_pool_lock);
+}
+
+/* Completion of one queued TUN write: the receive buffer can go back to the
+ * pool now.  Runs on the device loop, possibly from inside tx_to_tun(). */
+static void tun_write_done(void *ctx, void *packet, int result) {
+    wg_device_t *dev = ctx;
+
+    if (result == -ECANCELED)
+        dev->tun_write_cancelled++;
+    else if (result < 0) {
+        dev->tun_write_errors++;
+        wg_dbg(dev, "TUN write error: %s", strerror(-result));
+    }
+    rx_buffer_release(dev, packet);
+}
+
+/* The writer dropped io_uring at runtime; it keeps working through write(2). */
+static void tun_write_notice(void *ctx, int reason) {
+    wg_device_t *dev = ctx;
+    wg_err(dev, "TUN io_uring disabled (%s), using write()", strerror(-reason));
+}
+
+/* Hand one decrypted packet to the TUN device.
+ *
+ * When the writer accepts the packet it owns `buf` until the done callback
+ * releases it, so the caller must not touch it afterwards.  Otherwise the
+ * packet is written synchronously and `buf` stays with the caller.
+ * Returns 1 when ownership moved to the writer, 0 when the packet was written
+ * directly, and -1 when it was dropped. */
+static int tx_to_tun(wg_device_t *dev, wg_rx_buffer_t *buf, size_t len) {
+    int ret = tun_writer_enqueue(dev->tun_writer, buf->data, len, buf);
+
+    if (ret == -ENOBUFS) {
+        /* Queue full: drain it, then retry so the packet keeps its place in
+         * the packet order. */
+        dev->tun_write_pressure++;
+        tun_writer_flush(dev->tun_writer);
+        ret = tun_writer_enqueue(dev->tun_writer, buf->data, len, buf);
+    }
+    if (ret == 0)
+        return 1;
+    if (ret == -ESHUTDOWN || ret == -EIO || ret == -ENOBUFS) {
+        /* Writer is shutting down or unusable: write the packet directly so
+         * it is not lost. */
+        dev->tun_write_pressure++;
+        if (tun_write(dev->tun_fd, buf->data, len) == (ssize_t)len)
+            return 0;
+        dev->tun_write_errors++;
+        wg_dbg(dev, "TUN write error: %s", strerror(errno));
+        return -1;
+    }
+    /* -EMSGSIZE / -EINVAL: the packet can never be written. */
+    dev->tun_write_dropped++;
+    wg_dbg(dev, "Dropped oversized TUN packet: %s", strerror(-ret));
+    return -1;
 }
 
 /* Consumes sreq on every path; queued sends release it in udp_send_done. */
@@ -869,9 +932,10 @@ static void handle_transport(wg_device_t *dev,
                         allowed = 1;
                 }
             }
-            if (allowed)
-                tun_write(dev->tun_fd, plaintext, ptlen);
-            else
+            if (allowed) {
+                if (tx_to_tun(dev, ptbuf, ptlen) > 0)
+                    return; /* writer owns ptbuf; completion releases it */
+            } else
                 wg_dbg(dev, "Dropped packet from peer: not in allowed IPs");
 #ifdef WGX_WITH_USERSOCKET_MODES
         }
@@ -1097,6 +1161,31 @@ int device_start(wg_device_t *dev) {
         uv_poll_init(dev->loop, &dev->tun_poll, dev->tun_fd);
         dev->tun_poll.data = dev;
         uv_poll_start(&dev->tun_poll, UV_READABLE, on_tun_readable);
+
+        /* Batching needs io_uring; WGX_TUN_WRITER=write forces the plain
+         * write() path, which is useful for A/B measurements. */
+        const char *writer_mode = getenv("WGX_TUN_WRITER");
+        tun_writer_config_t wcfg = {
+            .loop = dev->loop,
+            .fd = dev->tun_fd,
+            .done = tun_write_done,
+            .notice = tun_write_notice,
+            .ctx = dev,
+            .queue_len = TUN_WRITE_QUEUE_LEN,
+            .batch_max = TUN_WRITE_BATCH_MAX,
+            .use_io_uring = !(writer_mode && strcmp(writer_mode, "write") == 0),
+        };
+        int ret = tun_writer_create(&dev->tun_writer, &wcfg);
+        if (ret < 0) {
+            /* The writer is the only TX path to the TUN device, so this is
+             * fatal rather than a silent degradation. */
+            wg_err(dev, "Failed to create TUN writer: %s", strerror(-ret));
+            return ret;
+        }
+        wg_dbg(dev, "TUN writer ready (%s, batch=%u)",
+               tun_writer_backend(dev->tun_writer) == TUN_WRITER_BACKEND_IO_URING
+                   ? "io_uring" : "write",
+               TUN_WRITE_BATCH_MAX);
     }
 
     /* Start UAPI server (skipped in SOCKS5 mode and Android JNI mode) */
@@ -1113,8 +1202,30 @@ int device_start(wg_device_t *dev) {
     return 0;
 }
 
-void device_stop(wg_device_t *dev) {
+int device_stop(wg_device_t *dev) {
     if (!dev->socks5_mode) {
+        /* Flush whatever is still queued so it is not dropped on the floor,
+         * then drain and release the writer. */
+        if (dev->tun_writer) {
+            tun_writer_flush(dev->tun_writer);
+            tun_writer_stats_t st;
+            tun_writer_get_stats(dev->tun_writer, &st);
+            wg_dbg(dev, "TUN writer: %llu packets in %llu batches, %llu syscalls",
+                   (unsigned long long)st.packets,
+                   (unsigned long long)st.batches,
+                   (unsigned long long)st.syscalls);
+        }
+        int ret = tun_writer_destroy(dev->tun_writer);
+        if (ret < 0) {
+            /* Buffers of in-flight writes may still be kernel-owned, so the
+             * writer stays alive; the caller exits the process instead of
+             * returning those buffers to the pool. */
+            wg_err(dev, "Failed to drain TUN writes: %s", strerror(-ret));
+            return ret;
+        }
+        dev->tun_writer = NULL;
+        if (dev->tun_poll.data == NULL)
+            wg_err(dev, "BUG: TUN poll handle was not initialized");
         uv_poll_stop(&dev->tun_poll);
         uv_close((uv_handle_t *)&dev->tun_poll, NULL);
         if (dev->tun_fd >= 0) {
@@ -1148,6 +1259,7 @@ void device_stop(wg_device_t *dev) {
         dev->tcpstack = NULL;
     }
 #endif
+    return 0;
 }
 
 void device_free(wg_device_t *dev) {

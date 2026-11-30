@@ -11,10 +11,11 @@ int device_init(wg_device_t *dev, const char *ifname, uv_loop_t *loop);
 /* Start the device: open TUN, bind UDP, start UAPI. */
 int device_start(wg_device_t *dev);
 
-/* Shut down the device. */
-void device_stop(wg_device_t *dev);
+/* Shut down the device. A negative errno leaves pending TUN writes owned;
+ * retry shutdown or terminate the process before releasing device resources. */
+int device_stop(wg_device_t *dev);
 
-/* Free all resources. */
+/* Free all resources after successful shutdown. */
 void device_free(wg_device_t *dev);
 
 /* Create a new peer and add to device. */

@@ -53,7 +53,10 @@ static void on_signal(uv_signal_t *handle, int signum) {
     (void)signum;
     fprintf(stderr, "\nShutting down...\n");
     uv_signal_stop(handle);
-    device_stop(&g_device);
+    /* A failed wait leaves kernel requests referencing device buffers. Exit
+     * without running userspace cleanup; the kernel owns process teardown. */
+    if (device_stop(&g_device) < 0)
+        _exit(1);
     uv_stop(g_loop.data ? (uv_loop_t *)g_loop.data : &g_loop);
 }
 

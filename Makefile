@@ -15,6 +15,7 @@ SRCS := \
 	$(SRCDIR)/allowedips.c  \
 	$(SRCDIR)/noise.c       \
 	$(SRCDIR)/tun.c         \
+	$(SRCDIR)/tun_writer.c  \
 	$(SRCDIR)/device.c      \
 	$(SRCDIR)/timers.c      \
 	$(SRCDIR)/uapi.c        \
@@ -49,7 +50,14 @@ LDFLAGS := \
 	-lrt \
 	-lm
 
-.PHONY: all clean asan
+# Optional Linux TUN batching; WITH_IO_URING=0 keeps plain write().
+WITH_IO_URING ?= $(shell pkg-config --atleast-version=2.0 liburing 2>/dev/null && echo 1 || echo 0)
+ifeq ($(WITH_IO_URING),1)
+CPPFLAGS += -DWGX_HAVE_LIBURING=1 $(shell pkg-config --cflags liburing)
+LDLIBS += $(shell pkg-config --libs liburing)
+endif
+
+.PHONY: all clean asan test
 
 all: $(OBJDIR) $(TARGET)
 
@@ -57,13 +65,26 @@ $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
 $(TARGET): $(OBJS)
-	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 	@echo "Built: $@"
 
 $(OBJDIR)/%.o: $(SRCDIR)/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 -include $(OBJS:.o=.d)
+
+# Unit tests for the TUN writer.  They drive the writer over a socketpair, so
+# they need neither privileges nor /dev/net/tun.
+TEST_BIN := $(OBJDIR)/test_tun_writer
+TEST_SRCS := tests/test_tun_writer.c $(SRCDIR)/tun_writer.c
+TEST_CFLAGS := $(CPPFLAGS) $(CFLAGS)
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+$(TEST_BIN): $(TEST_SRCS) $(SRCDIR)/tun_writer.h
+	@mkdir -p $(OBJDIR)
+	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $@ -luv -lpthread $(LDLIBS)
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)

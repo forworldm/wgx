@@ -12,6 +12,11 @@ pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
 pkg_check_modules(LIBUV REQUIRED IMPORTED_TARGET libuv)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 
+option(WGX_IO_URING "Enable batched TUN writes when liburing is available" ON)
+if(WGX_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    pkg_check_modules(LIBURING IMPORTED_TARGET liburing>=2.0)
+endif()
+
 add_executable(wgx
     src/main.c
     src/blake2s.c
@@ -21,6 +26,7 @@ add_executable(wgx
     src/allowedips.c
     src/noise.c
     src/tun.c
+    src/tun_writer.c
     src/device.c
     src/timers.c
     src/uapi.c
@@ -41,6 +47,31 @@ target_link_libraries(wgx PRIVATE
     PkgConfig::SODIUM
     Threads::Threads
 )
+
+if(WGX_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET PkgConfig::LIBURING)
+    target_compile_definitions(wgx PRIVATE WGX_HAVE_LIBURING=1)
+    target_link_libraries(wgx PRIVATE PkgConfig::LIBURING)
+endif()
+
+enable_testing()
+
+option(WGX_BUILD_TESTS "Build the tun_writer unit tests" ON)
+if(WGX_BUILD_TESTS)
+    add_executable(test_tun_writer
+        tests/test_tun_writer.c
+        src/tun_writer.c
+    )
+    target_include_directories(test_tun_writer PRIVATE src)
+    target_link_libraries(test_tun_writer PRIVATE
+        PkgConfig::LIBUV
+        Threads::Threads
+    )
+    if(TARGET PkgConfig::LIBURING)
+        target_compile_definitions(test_tun_writer PRIVATE WGX_HAVE_LIBURING=1)
+        target_link_libraries(test_tun_writer PRIVATE PkgConfig::LIBURING)
+    endif()
+    add_test(NAME tun_writer COMMAND test_tun_writer)
+endif()
 
 install(TARGETS wgx
     RUNTIME DESTINATION bin

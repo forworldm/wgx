@@ -90,6 +90,7 @@ struct wg_handshake;
 struct tcpstack;
 struct socks5_server;
 struct tcp_worker;
+struct tun_writer;
 
 #define WG_TX_BUFFER_POOL_SIZE  512
 #define WG_TX_BUFFER_SIZE       (MSG_TRANSPORT_HDR_SIZE + WG_DEFAULT_MTU + WG_AEAD_TAG_LEN)
@@ -293,6 +294,12 @@ typedef struct wg_device {
 
     /* TUN fd */
     int                 tun_fd;
+    struct tun_writer  *tun_writer;
+    /* TUN write-path counters, useful when diagnosing drops. */
+    uint64_t            tun_write_errors;
+    uint64_t            tun_write_dropped;
+    uint64_t            tun_write_cancelled;
+    uint64_t            tun_write_pressure;
     char                ifname[16];
 
     /* UAPI socket path */
