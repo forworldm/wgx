@@ -113,13 +113,14 @@ void tun_writer_get_stats(const tun_writer_t *writer, tun_writer_stats_t *out);
 
 /* Destroy the writer.
  *
- * Queued packets that were never submitted are completed with -ECANCELED, and
- * in-flight io_uring writes are drained with a bounded budget of
- * `drain_timeout_ms`, so no kernel request outlives the writer and every
- * completion callback has run when this function returns.  The caller may
- * release buffers and close the TUN fd afterwards.  The writer object itself
- * is released from the loop's close callbacks; the pointer must not be used
- * again.
+ * In-flight io_uring writes are drained with a bounded budget of
+ * `drain_timeout_ms`, and packets still queued are written synchronously so
+ * shutdown does not drop them.  Only packets that cannot be written (device
+ * full) are completed with -ECANCELED.  No kernel request outlives the
+ * writer and every completion callback has run when this function returns.
+ * The caller may release buffers and close the TUN fd afterwards.  The
+ * writer object itself is released from the loop's close callbacks; the
+ * pointer must not be used again.
  *
  * Returns 0 on success and a negative errno if the kernel side drain failed
  * (-ETIMEDOUT when the budget expired).  In that case completions for the

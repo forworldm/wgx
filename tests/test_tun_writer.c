@@ -79,6 +79,8 @@ typedef struct {
     /* re-entrancy test: enqueue one more packet from every completion */
     int         reenter;
     unsigned    reenter_budget;
+    /* re-entrancy burst: first completion enqueues a full batch at once */
+    int         reenter_burst;
 } fx_t;
 
 static const uint8_t *g_payload[MAX_PACKETS];
@@ -121,6 +123,17 @@ static void done_cb(void *ctx, void *packet, int result)
         if (tun_writer_enqueue(fx->writer, g_payload[next], g_len[next],
                                (void *)(uintptr_t)next) == 0)
             fx->enqueued++;
+    }
+    if (fx->reenter_burst && fx->done_count == 1 && result >= 0) {
+        /* First completion enqueues a full batch at once.  A nested flush
+         * must not overwrite the batch still being delivered. */
+        for (unsigned j = 0; j < 8; j++) {
+            unsigned next = 8 + j;
+
+            if (tun_writer_enqueue(fx->writer, g_payload[next], g_len[next],
+                                   (void *)(uintptr_t)next) == 0)
+                fx->enqueued++;
+        }
     }
     if (result == -ECANCELED) {
         fx->cancelled++;
@@ -456,11 +469,12 @@ static void test_batch_threshold(void)
     }
 }
 
-/* Packets still queued when the writer is destroyed are cancelled, and the
- * caller's buffers are handed back exactly once. */
-static void test_destroy_cancels_queue(void)
+/* Packets still queued when the writer is destroyed are written
+ * synchronously, not cancelled, and the caller's buffers are handed back
+ * exactly once. */
+static void test_destroy_drains_queue(void)
 {
-    printf("test_destroy_cancels_queue\n");
+    printf("test_destroy_drains_queue\n");
 
     for (int uring = 0; uring <= 1; uring++) {
         fx_t fx;
@@ -474,10 +488,12 @@ static void test_destroy_cancels_queue(void)
         fx.writer = NULL;
 
         CHECK_EQ(fx.done_count, 7);
-        CHECK_EQ(fx.cancelled, 7);
-        CHECK_EQ(fx.failed, 0);   /* cancellation is not a write failure */
+        CHECK_EQ(fx.cancelled, 0);
+        CHECK_EQ(fx.failed, 0);
         drain_rx(&fx);
-        CHECK_EQ(fx.recv_count, 0); /* nothing was written */
+        CHECK_EQ(fx.recv_count, 7);
+        CHECK_EQ(fx.recv_order_err, 0);
+        CHECK_EQ(fx.recv_content_err, 0);
 
         uv_run(&fx.loop, UV_RUN_DEFAULT);
         uv_loop_close(&fx.loop);
@@ -598,6 +614,37 @@ static void test_reentrant_enqueue(void)
     }
 }
 
+/* A completion that enqueues a full batch at once must not corrupt the
+ * batch still being delivered. */
+static void test_reentrant_burst(void)
+{
+    printf("test_reentrant_burst\n");
+
+    for (int uring = 0; uring <= 1; uring++) {
+        fx_t fx;
+
+        fx_init(&fx, 64, 8, uring);
+        fx.reenter_burst = 1;
+
+        for (unsigned i = 0; i < 8; i++)
+            CHECK_EQ(enqueue_packet(&fx, i), 0);
+
+        for (int i = 0; i < 200 && tun_writer_pending(fx.writer); i++)
+            run_loop(&fx);
+
+        /* 8 initial + 8 burst-enqueued during the first delivery */
+        CHECK_EQ(fx.done_count, 16);
+        CHECK_EQ(fx.enqueued, 16);
+        CHECK_EQ(fx.recv_count, 16);
+        CHECK_EQ(fx.failed, 0);
+        CHECK_EQ(fx.done_order_err, 0);
+        CHECK_EQ(fx.recv_order_err, 0);
+        CHECK_EQ(fx.recv_content_err, 0);
+        CHECK_EQ(tun_writer_pending(fx.writer), 0);
+        fx_finish(&fx);
+    }
+}
+
 /* The writer keeps working when the device queue is full: transient EAGAIN
  * must be retried, not reported as a packet failure. */
 static void test_transient_backpressure(void)
@@ -686,10 +733,11 @@ int main(void)
     test_syscall_budget();
     test_loop_driven_flush();
     test_batch_threshold();
-    test_destroy_cancels_queue();
+    test_destroy_drains_queue();
     test_destroy_drains_in_flight();
     test_queue_saturation();
     test_reentrant_enqueue();
+    test_reentrant_burst();
     test_transient_backpressure();
     test_write_error_accounting();
     test_stress_order_and_integrity();

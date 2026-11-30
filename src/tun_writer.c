@@ -97,6 +97,7 @@ struct tun_writer {
     int      degraded;    /* io_uring abandoned, use write() */
     int      suspended;   /* completions lost: no more kernel writes */
     int      blocked;     /* device was busy: stop this flush round */
+    int      delivering;  /* inside a done callback wave: defer flushes */
     int      notice_sent;
     unsigned closing;     /* outstanding uv handles */
     unsigned drain_ms;
@@ -252,6 +253,11 @@ static void write_backend_emit(tun_writer_t *w)
     batch_take(w, n);
     note_batch(w, n);
 
+    /* From here on, done callbacks (via requeue excess or delivery) may
+     * enqueue again.  Defer flushes until the wave is done so a nested
+     * batch_take cannot overwrite the batch array being walked. */
+    w->delivering = 1;
+
     for (unsigned i = 0; i < n; i++) {
         w->batch[i].result = write_now(w, &w->batch[i]);
         if (is_transient(w->batch[i].result)) {
@@ -268,6 +274,8 @@ static void write_backend_emit(tun_writer_t *w)
 
     for (unsigned i = 0; i < n; i++)
         deliver(w, &w->batch[i], w->batch[i].result);
+
+    w->delivering = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -408,9 +416,11 @@ static int ring_finish_batch(tun_writer_t *w, int reason)
     unsigned n = w->batch_count;
     unsigned submitted = w->submitted;
 
-    /* Detach the batch first: callbacks may enqueue packets again and even
-     * submit a new batch through flush_pending(). */
+    /* Detach the batch first: callbacks may enqueue packets again.  Defer
+     * flushes until the wave is done so a nested batch_take cannot overwrite
+     * the batch array being walked. */
     batch_reset(w);
+    w->delivering = 1;
 
     for (unsigned i = 0; i < n; i++) {
         tun_wr_req_t *req = &w->batch[i];
@@ -421,10 +431,15 @@ static int ring_finish_batch(tun_writer_t *w, int reason)
             result = write_now(w, req);
         } else if (req->result >= 0) {
             result = normalize(req->result, req->len);
+        } else if (is_transient(req->result)) {
+            /* Device queue full: a write() now would fail the same way.
+             * Keep this packet and the rest for a later round. */
+            requeue(w, &w->batch[i], n - i);
+            break;
         } else {
-            /* -EAGAIN: device queue full.  -ECANCELED: the tail of a link
-             * broken by an earlier failure.  Everything else is a real
-             * error.  All are retried once, in order. */
+            /* -ECANCELED: the tail of a link broken by an earlier failure.
+             * Everything else is a real error.  All are retried once, in
+             * order. */
             if (is_fatal_op(req->result))
                 fatal = req->result;
             result = write_now(w, req);
@@ -437,6 +452,8 @@ static int ring_finish_batch(tun_writer_t *w, int reason)
         }
         deliver(w, req, result);
     }
+
+    w->delivering = 0;
 
     if (reason && is_fatal_op(reason))
         fatal = fatal ? fatal : reason;
@@ -469,6 +486,13 @@ static void ring_flush(tun_writer_t *w)
     while (w->count && !w->blocked) {
         unsigned n = w->count < w->batch_max ? w->count : w->batch_max;
         int ret;
+
+        /* A lone packet gains nothing from io_uring (one enter either way)
+         * but pays SQE preparation and reap.  Write it directly. */
+        if (n == 1) {
+            write_backend_emit(w);
+            return;
+        }
 
         batch_take(w, n);
         note_batch(w, n);
@@ -576,7 +600,10 @@ static void ring_teardown(tun_writer_t *w)
 
 static void flush_pending(tun_writer_t *w)
 {
-    if (w->stopping || w->suspended || !w->count)
+    /* While delivering completions, a done callback may enqueue again.  The
+     * batch array is still being walked, so defer the flush until the wave
+     * is done; the next loop iteration (or the caller's flush) picks it up. */
+    if (w->stopping || w->suspended || w->delivering || !w->count)
         return;
 
     /* A blocked flag only limits one flush round: the next loop iteration
@@ -790,7 +817,20 @@ int tun_writer_destroy(tun_writer_t *w)
     ring_teardown(w);
 #endif
 
-    /* Packets that never reached the kernel are cancelled: the device is going
+    /* Drain what is still queued through write(2) so shutdown does not drop
+     * packets that were never submitted.  If the device is full, the emit
+     * makes no progress and the remainder is cancelled below. */
+    if (!w->suspended) {
+        while (w->count) {
+            unsigned before = w->count;
+
+            write_backend_emit(w);
+            if (w->count == before)
+                break;
+        }
+    }
+
+    /* Packets that could not be written are cancelled: the device is going
      * away, so writing them would be pointless work. */
     while (w->count) {
         tun_wr_req_t req = *queue_at(w, 0);
