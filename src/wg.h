@@ -90,6 +90,7 @@ struct wg_handshake;
 struct tcpstack;
 struct socks5_server;
 struct tcp_worker;
+struct tun_reader;
 struct tun_writer;
 
 #define WG_TX_BUFFER_POOL_SIZE  512
@@ -290,10 +291,12 @@ typedef struct wg_device {
     char                udp_recv_buffer[WG_UDP_RECV_BUFFER_SIZE];
     int                 udp6_active;  /* 1 if udp6 was successfully bound */
     uv_poll_t           tun_poll;
+    int                 tun_poll_events;
     uv_pipe_t           uapi_server;
 
     /* TUN fd */
     int                 tun_fd;
+    struct tun_reader  *tun_reader;
     struct tun_writer  *tun_writer;
     /* TUN write-path counters, useful when diagnosing drops. */
     uint64_t            tun_write_errors;

@@ -3,6 +3,7 @@
  */
 #include "device.h"
 #include "tun.h"
+#include "tun_reader.h"
 #include "tun_writer.h"
 #include "timers.h"
 #include "uapi.h"
@@ -29,9 +30,10 @@
 
 #define WG_UDP_SOCKET_BUFFER_SIZE (4 * 1024 * 1024)
 
-/* TUN write batching: up to TUN_WRITE_BATCH_MAX decrypted packets are handed
- * to the kernel by one io_uring submission, and the queue absorbs one burst
+/* TUN read/write batching: up to 64 packets are posted or handed to the
+ * kernel by one io_uring submission, and the write queue absorbs one burst
  * (receive burst + retransmits) while a batch is in flight. */
+#define TUN_READ_BATCH_MAX  64u
 #define TUN_WRITE_BATCH_MAX 64u
 #define TUN_WRITE_QUEUE_LEN 256u
 
@@ -211,6 +213,12 @@ static void tun_write_done(void *ctx, void *packet, int result) {
     rx_buffer_release(dev, packet);
 }
 
+/* The reader dropped io_uring at runtime; it keeps working through read(2). */
+static void tun_read_notice(void *ctx, int reason) {
+    wg_device_t *dev = ctx;
+    wg_err(dev, "TUN reader io_uring disabled (%s), using read()", strerror(-reason));
+}
+
 /* The writer dropped io_uring at runtime; it keeps working through write(2). */
 static void tun_write_notice(void *ctx, int reason) {
     wg_device_t *dev = ctx;
@@ -219,12 +227,29 @@ static void tun_write_notice(void *ctx, int reason) {
 
 static void on_tun_readable(uv_poll_t *handle, int status, int events);
 
-/* Share the existing TUN poll handle; only watch writability while blocked. */
-static int tun_write_watch(void *ctx, int enabled) {
-    wg_device_t *dev = ctx;
-    int events = UV_READABLE | (enabled ? UV_WRITABLE : 0);
+static int update_tun_poll(wg_device_t *dev, int flag, int enabled) {
+    int events = enabled ? (dev->tun_poll_events | flag)
+                         : (dev->tun_poll_events & ~flag);
+    int ret;
 
-    return uv_poll_start(&dev->tun_poll, events, on_tun_readable);
+    if (events == dev->tun_poll_events)
+        return 0;
+    if (events == 0)
+        ret = uv_poll_stop(&dev->tun_poll);
+    else
+        ret = uv_poll_start(&dev->tun_poll, events, on_tun_readable);
+    if (ret == 0)
+        dev->tun_poll_events = events;
+    return ret;
+}
+
+/* Share the existing TUN poll handle between reader and writer fallback paths. */
+static int tun_read_watch(void *ctx, int enabled) {
+    return update_tun_poll(ctx, UV_READABLE, enabled);
+}
+
+static int tun_write_watch(void *ctx, int enabled) {
+    return update_tun_poll(ctx, UV_WRITABLE, enabled);
 }
 
 /* Hand one decrypted packet to the TUN device.
@@ -1016,37 +1041,35 @@ static void on_udp_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
     buf->len  = WG_UDP_RECV_BUFFER_SIZE;
 }
 
-/* ---- TUN poll callback ---- */
+/* ---- TUN read & poll callbacks ---- */
+static void tun_read_packet(void *ctx, const uint8_t *buf, size_t pktlen) {
+    wg_device_t *dev = ctx;
+    /* Determine destination from IP header */
+    wg_peer_t *peer = NULL;
+    if (pktlen >= 1) {
+        uint8_t version = (buf[0] >> 4) & 0xf;
+        if (version == 4 && pktlen >= sizeof(struct iphdr)) {
+            struct iphdr *ip4 = (struct iphdr *)buf;
+            struct in_addr dst;
+            memcpy(&dst, &ip4->daddr, sizeof(dst));
+            peer = allowedips_lookup_v4(&dev->allowedips, &dst);
+        } else if (version == 6 && pktlen >= sizeof(struct ip6_hdr)) {
+            struct ip6_hdr *ip6 = (struct ip6_hdr *)buf;
+            struct in6_addr dst;
+            memcpy(&dst, &ip6->ip6_dst, sizeof(dst));
+            peer = allowedips_lookup_v6(&dev->allowedips, &dst);
+        }
+    }
+    if (!peer) return;
+    device_send_to_peer(dev, peer, buf, pktlen);
+}
+
 static void on_tun_readable(uv_poll_t *handle, int status, int events) {
     wg_device_t *dev = handle->data;
     if (status < 0 || (events & UV_WRITABLE))
         tun_writer_on_writable(dev->tun_writer, status);
-    if (status < 0 || !(events & UV_READABLE)) return;
-
-    uint8_t buf[WG_MAX_MESSAGE_SIZE];
-    ssize_t n;
-
-    while ((n = tun_read(dev->tun_fd, buf, sizeof(buf))) > 0) {
-        size_t pktlen = (size_t)n;
-        /* Determine destination from IP header */
-        wg_peer_t *peer = NULL;
-        if (pktlen >= 1) {
-            uint8_t version = (buf[0] >> 4) & 0xf;
-            if (version == 4 && pktlen >= sizeof(struct iphdr)) {
-                struct iphdr *ip4 = (struct iphdr *)buf;
-                struct in_addr dst;
-                memcpy(&dst, &ip4->daddr, sizeof(dst));
-                peer = allowedips_lookup_v4(&dev->allowedips, &dst);
-            } else if (version == 6 && pktlen >= sizeof(struct ip6_hdr)) {
-                struct ip6_hdr *ip6 = (struct ip6_hdr *)buf;
-                struct in6_addr dst;
-                memcpy(&dst, &ip6->ip6_dst, sizeof(dst));
-                peer = allowedips_lookup_v6(&dev->allowedips, &dst);
-            }
-        }
-        if (!peer) continue;
-        device_send_to_peer(dev, peer, buf, pktlen);
-    }
+    if (status < 0 || (events & UV_READABLE))
+        tun_reader_on_readable(dev->tun_reader, status);
 }
 
 /* ---- Device init/start ---- */
@@ -1165,11 +1188,34 @@ int device_start(wg_device_t *dev) {
     cookie_checker_init(&dev->cookie_checker, dev->public_key);
     pthread_rwlock_unlock(&dev->identity_lock);
 
-    /* Start TUN poll (skipped in SOCKS5 mode) */
+    /* Start TUN reader/writer (skipped in SOCKS5 mode) */
     if (!dev->socks5_mode) {
         uv_poll_init(dev->loop, &dev->tun_poll, dev->tun_fd);
         dev->tun_poll.data = dev;
-        uv_poll_start(&dev->tun_poll, UV_READABLE, on_tun_readable);
+        dev->tun_poll_events = 0;
+
+        /* Batching needs io_uring; WGX_TUN_READER=read forces the plain
+         * read() path, which is useful for A/B measurements. */
+        const char *reader_mode = getenv("WGX_TUN_READER");
+        tun_reader_config_t rcfg = {
+            .loop = dev->loop,
+            .fd = dev->tun_fd,
+            .read = tun_read_packet,
+            .notice = tun_read_notice,
+            .ctx = dev,
+            .batch_max = TUN_READ_BATCH_MAX,
+            .use_io_uring = !(reader_mode && strcmp(reader_mode, "read") == 0),
+            .watch_readable = tun_read_watch,
+        };
+        int rret = tun_reader_create(&dev->tun_reader, &rcfg);
+        if (rret < 0) {
+            wg_err(dev, "Failed to create TUN reader: %s", strerror(-rret));
+            return rret;
+        }
+        wg_dbg(dev, "TUN reader ready (%s, batch=%u)",
+               tun_reader_backend(dev->tun_reader) == TUN_READER_BACKEND_IO_URING
+                   ? "io_uring" : "read",
+               TUN_READ_BATCH_MAX);
 
         /* Batching needs io_uring; WGX_TUN_WRITER=write forces the plain
          * write() path, which is useful for A/B measurements. */
@@ -1189,6 +1235,8 @@ int device_start(wg_device_t *dev) {
         if (ret < 0) {
             /* The writer is the only TX path to the TUN device, so this is
              * fatal rather than a silent degradation. */
+            tun_reader_destroy(dev->tun_reader);
+            dev->tun_reader = NULL;
             wg_err(dev, "Failed to create TUN writer: %s", strerror(-ret));
             return ret;
         }
@@ -1214,6 +1262,20 @@ int device_start(wg_device_t *dev) {
 
 int device_stop(wg_device_t *dev) {
     if (!dev->socks5_mode) {
+        if (dev->tun_reader) {
+            tun_reader_stats_t rst;
+            tun_reader_get_stats(dev->tun_reader, &rst);
+            wg_dbg(dev, "TUN reader: %llu packets in %llu batches, %llu syscalls",
+                   (unsigned long long)rst.packets,
+                   (unsigned long long)rst.batches,
+                   (unsigned long long)rst.syscalls);
+            int rret = tun_reader_destroy(dev->tun_reader);
+            if (rret < 0) {
+                wg_err(dev, "Failed to stop TUN reader: %s", strerror(-rret));
+                return rret;
+            }
+            dev->tun_reader = NULL;
+        }
         /* Flush whatever is still queued so it is not dropped on the floor,
          * then drain and release the writer. */
         if (dev->tun_writer) {
@@ -1237,6 +1299,7 @@ int device_stop(wg_device_t *dev) {
         if (dev->tun_poll.data == NULL)
             wg_err(dev, "BUG: TUN poll handle was not initialized");
         uv_poll_stop(&dev->tun_poll);
+        dev->tun_poll_events = 0;
         uv_close((uv_handle_t *)&dev->tun_poll, NULL);
         if (dev->tun_fd >= 0) {
             tun_close(dev->tun_fd);

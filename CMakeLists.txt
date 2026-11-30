@@ -26,6 +26,7 @@ add_executable(wgx
     src/allowedips.c
     src/noise.c
     src/tun.c
+    src/tun_reader.c
     src/tun_writer.c
     src/device.c
     src/timers.c
@@ -72,6 +73,22 @@ if(WGX_BUILD_TESTS)
         target_link_options(test_tun_writer PRIVATE "-Wl,--wrap=io_uring_submit")
     endif()
     add_test(NAME tun_writer COMMAND test_tun_writer)
+
+    add_executable(test_tun_reader
+        tests/test_tun_reader.c
+        src/tun_reader.c
+    )
+    target_include_directories(test_tun_reader PRIVATE src)
+    target_link_libraries(test_tun_reader PRIVATE
+        PkgConfig::LIBUV
+        Threads::Threads
+    )
+    if(TARGET PkgConfig::LIBURING)
+        target_compile_definitions(test_tun_reader PRIVATE WGX_HAVE_LIBURING=1)
+        target_link_libraries(test_tun_reader PRIVATE PkgConfig::LIBURING)
+        target_link_options(test_tun_reader PRIVATE "-Wl,--wrap=io_uring_submit")
+    endif()
+    add_test(NAME tun_reader COMMAND test_tun_reader)
 endif()
 
 install(TARGETS wgx

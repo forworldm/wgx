@@ -15,6 +15,7 @@ SRCS := \
 	$(SRCDIR)/allowedips.c  \
 	$(SRCDIR)/noise.c       \
 	$(SRCDIR)/tun.c         \
+	$(SRCDIR)/tun_reader.c  \
 	$(SRCDIR)/tun_writer.c  \
 	$(SRCDIR)/device.c      \
 	$(SRCDIR)/timers.c      \
@@ -74,18 +75,25 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.c
 
 -include $(OBJS:.o=.d)
 
-# Unit tests for the TUN writer.  They drive the writer over a socketpair, so
-# they need neither privileges nor /dev/net/tun.
+# Unit tests for the TUN reader and writer.  They drive the backends over a
+# socketpair, so they need neither privileges nor /dev/net/tun.
 TEST_BIN := $(OBJDIR)/test_tun_writer
 TEST_SRCS := tests/test_tun_writer.c $(SRCDIR)/tun_writer.c
+TEST_READER_BIN := $(OBJDIR)/test_tun_reader
+TEST_READER_SRCS := tests/test_tun_reader.c $(SRCDIR)/tun_reader.c
 TEST_CFLAGS := $(CPPFLAGS) $(CFLAGS)
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(TEST_READER_BIN)
 	./$(TEST_BIN)
+	./$(TEST_READER_BIN)
 
 $(TEST_BIN): $(TEST_SRCS) $(SRCDIR)/tun_writer.h
 	@mkdir -p $(OBJDIR)
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $@ $(TEST_LDFLAGS) -luv -lpthread $(LDLIBS)
+
+$(TEST_READER_BIN): $(TEST_READER_SRCS) $(SRCDIR)/tun_reader.h
+	@mkdir -p $(OBJDIR)
+	$(CC) $(TEST_CFLAGS) $(TEST_READER_SRCS) -o $@ $(TEST_LDFLAGS) -luv -lpthread $(LDLIBS)
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)
