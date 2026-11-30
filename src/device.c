@@ -1355,8 +1355,8 @@ int device_start(wg_device_t *dev) {
         dev->tun_poll.data = dev;
         dev->tun_poll_events = 0;
 
-        /* Batching needs io_uring; WGX_TUN_READER=read forces the plain
-         * read() path, which is useful for A/B measurements. */
+        /* Use read() by default; WGX_TUN_READER=io_uring enables the
+         * experimental io_uring reader for A/B measurements. */
         const char *reader_mode = getenv("WGX_TUN_READER");
         tun_reader_config_t rcfg = {
             .loop = dev->loop,
@@ -1365,7 +1365,7 @@ int device_start(wg_device_t *dev) {
             .notice = tun_read_notice,
             .ctx = dev,
             .batch_max = TUN_READ_BATCH_MAX,
-            .use_io_uring = !(reader_mode && strcmp(reader_mode, "read") == 0),
+            .use_io_uring = reader_mode && strcmp(reader_mode, "io_uring") == 0,
             .watch_readable = tun_read_watch,
         };
         int rret = tun_reader_create(&dev->tun_reader, &rcfg);
