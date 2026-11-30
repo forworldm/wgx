@@ -836,6 +836,11 @@ static void handle_transport(wg_device_t *dev,
                                const struct sockaddr_storage *src,
                                uint8_t *buf, size_t len) {
     if (len < MSG_TRANSPORT_SIZE) return;
+    if (len - MSG_TRANSPORT_SIZE > WG_DEFAULT_MTU) {
+        wg_dbg(dev, "Dropping oversized inbound packet: %zu > MTU %u",
+               len - MSG_TRANSPORT_SIZE, WG_DEFAULT_MTU);
+        return;
+    }
     msg_transport_hdr_t *hdr = (msg_transport_hdr_t *)buf;
 
     uint32_t receiver = wg_le32_to_cpu(hdr->receiver);
@@ -956,7 +961,6 @@ static void on_udp_recv(uv_udp_t *handle,
                          const struct sockaddr *addr,
                          unsigned flags) {
     wg_device_t *dev = handle->data;
-    (void)flags;
 
     if (nread < 0) {
         wg_dbg(dev, "UDP recv error: %s", uv_strerror((int)nread));
@@ -964,6 +968,10 @@ static void on_udp_recv(uv_udp_t *handle,
     }
     if (nread == 0 || !addr)
         return;
+    if (flags & UV_UDP_PARTIAL) {
+        wg_dbg(dev, "Dropping truncated UDP packet");
+        return;
+    }
 
     struct sockaddr_storage src;
     memset(&src, 0, sizeof(src));
