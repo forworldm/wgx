@@ -16,6 +16,7 @@
 #include "socks5.h"
 #endif
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -156,7 +157,8 @@ static void udp_send_req_release(wg_device_t *dev, wg_udp_send_req_t *req) {
 }
 
 static void udp_send_done(uv_udp_send_t *req, int status) {
-    wg_udp_send_req_t *sreq = (wg_udp_send_req_t *)req;
+    wg_udp_send_req_t *sreq =
+        (wg_udp_send_req_t *)((char *)req - offsetof(wg_udp_send_req_t, req));
     (void)status;
     wg_device_t *dev = req->handle->data;
     udp_send_req_release(dev, sreq);
