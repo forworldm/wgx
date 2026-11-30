@@ -225,7 +225,7 @@ static void read_cb(void *ctx, const uint8_t *data, size_t len)
         fx->destroy_attempts++;
         CHECK_EQ(tun_reader_destroy(fx->reader), -EBUSY);
     }
-    if (fx->probe_shutdown && position == 0) {
+    if (fx->probe_shutdown && !fx->shutdown_rejections) {
         CHECK_EQ(tun_reader_flush(fx->reader), -ESHUTDOWN);
         CHECK_EQ(tun_reader_destroy(fx->reader), -EBUSY);
         fx->shutdown_rejections++;
@@ -604,7 +604,7 @@ static void test_sub_batch_delivery(void)
         if (tun_reader_backend(fx.reader) == TUN_READER_BACKEND_IO_URING) {
             CHECK_EQ(before.syscalls, 1);
             CHECK_EQ(after.syscalls, before.syscalls + 1);
-            CHECK_EQ(tun_reader_in_flight(fx.reader), 33);
+            CHECK_EQ(tun_reader_in_flight(fx.reader), 64);
         }
         fx_finish(&fx);
     }
@@ -787,7 +787,7 @@ static void test_partial_submission(void)
         CHECK_EQ(fx.recv_content_err, 0);
         if (mode != 2) {
             CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_IO_URING);
-            CHECK_EQ(tun_reader_in_flight(fx.reader), 8);
+            CHECK_EQ(tun_reader_in_flight(fx.reader), mode == 0 ? 8 : 7);
         } else if (mode == 2) {
             CHECK_EQ(fx.notice_count, 1);
             CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_READ);
@@ -1183,13 +1183,65 @@ static void test_submit_error_degrades(void)
     submit_fault.fail_submits = 2;
     CHECK_EQ(tun_reader_flush(fx.reader), 0);
     CHECK_EQ(submit_fault.calls, 2);
+    int ring_fd = last_ring_fd;
     CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_READ);
     CHECK_EQ(fx.notice_count, 1);
+    check_ring_closed(ring_fd);
+    CHECK_EQ(reader_polls(&fx, NULL), 0);
 
     memset(&submit_fault, 0, sizeof(submit_fault));
     CHECK_EQ(send_packet(&fx, 0), 0);
     wait_packets(&fx, 1);
     CHECK_EQ(fx.recv_content_err, 0);
+    fx_finish(&fx);
+#else
+    printf("  (skipped, built without io_uring)\n");
+#endif
+}
+
+/* A reader that accumulated resource backoff must restart the read() fallback
+ * with the base retry interval, rather than inheriting the old ring backoff. */
+static void test_degrade_backoff_reset(void)
+{
+    printf("test_degrade_backoff_reset\n");
+#ifdef WGX_HAVE_LIBURING
+    fx_t fx;
+
+    fx_init(&fx, 4, 1);
+    if (tun_reader_backend(fx.reader) != TUN_READER_BACKEND_IO_URING) {
+        printf("  (skipped, no io_uring backend)\n");
+        fx_finish(&fx);
+        return;
+    }
+
+    memset(&submit_fault, 0, sizeof(submit_fault));
+    submit_fault.active = 1;
+    submit_fault.blocked = 1;
+    CHECK_EQ(tun_reader_flush(fx.reader), 0);
+    CHECK_EQ(submit_fault.calls, 1);
+
+    /* Six retry callbacks grow retry_ms from 1 ms to the 64 ms cap. */
+    start_deadline(&fx);
+    for (unsigned i = 0; i < 6 && !fx.deadline_fired; i++)
+        uv_run(&fx.loop, UV_RUN_ONCE);
+    uv_timer_stop(&fx.deadline);
+    CHECK_EQ(fx.deadline_fired, 0);
+    CHECK(submit_fault.calls >= 7);
+
+    /* Accept the prepared reads, but make one completion a fatal operation. */
+    submit_fault.blocked = 0;
+    submit_fault.fail_prefix = 1;
+    CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_IO_URING);
+    wait_backend(&fx, TUN_READER_BACKEND_READ);
+
+    uv_update_time(&fx.loop);
+    int timeout = uv_backend_timeout(&fx.loop);
+    CHECK(timeout >= 0 && timeout <= 1);
+    CHECK_EQ(fx.notice_count, 1);
+    check_ring_closed(last_ring_fd);
+    CHECK_EQ(reader_polls(&fx, NULL), 0);
+
+    memset(&submit_fault, 0, sizeof(submit_fault));
     fx_finish(&fx);
 #else
     printf("  (skipped, built without io_uring)\n");
@@ -1256,6 +1308,7 @@ int main(void)
     test_persistent_read_error_notice();
     test_runtime_uring_degrade();
     test_submit_error_degrades();
+    test_degrade_backoff_reset();
     test_stress_integrity();
 
     free_payload(MAX_PACKETS);

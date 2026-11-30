@@ -126,6 +126,7 @@ struct tun_reader {
     int             ring_poll_init;
     tun_rd_drain_t  drain_mode;
     int             drain_reason;
+    int             drain_backoff;
 #endif
 };
 
@@ -398,7 +399,15 @@ static void finish_degrade(tun_reader_t *r, int reason)
     ring_teardown(r);
     r->drain_mode = TUN_RD_DRAIN_NONE;
     r->backend = TUN_READER_BACKEND_READ;
-    r->state = TUN_RD_RUNNABLE;
+    if (r->drain_backoff) {
+        /* Do not carry io_uring resource backoff into the read() fallback. */
+        uv_timer_stop(&r->retry);
+        r->retry_ms = TUN_READER_RETRY_MS;
+        r->state = TUN_RD_WAIT_RESOURCE;
+    } else {
+        r->state = TUN_RD_RUNNABLE;
+    }
+    r->drain_backoff = 0;
 
     if (r->notice && !r->notice_sent) {
         int delivering = r->delivering;
@@ -545,6 +554,7 @@ static void ring_finish_reaped(tun_reader_t *r)
         free_push(r, r->deliver_batch[i]);
 
     if (fatal && r->drain_mode == TUN_RD_DRAIN_NONE) {
+        r->drain_backoff = !valid;
         degrade(r, fatal);
         return;
     }

@@ -43,8 +43,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <sys/socket.h>
-
 #include <uv.h>
 
 #ifdef WGX_HAVE_LIBURING
@@ -61,10 +59,6 @@
 #define TUN_WRITER_RETRY_MS           1u
 #define TUN_WRITER_RETRY_MAX_MS      64u
 #define TUN_WRITER_PUMP_BATCHES       4u
-
-/* Receive buffer requested for the ring fd: one epoll wakeup can then carry
- * many completion events instead of one wakeup per packet. */
-#define TUN_WRITER_RING_RCVBUF (256 * 1024)
 
 typedef struct {
     const uint8_t *data;
@@ -642,11 +636,6 @@ static int ring_setup(tun_writer_t *w, unsigned entries)
     io_uring_free_probe(probe);
     if (!supported)
         return -EOPNOTSUPP;
-
-    /* Bigger receive buffer on the ring fd: fewer epoll wakeups per batch. */
-    int rcvbuf = TUN_WRITER_RING_RCVBUF;
-    (void)setsockopt(w->ring.ring_fd, SOL_SOCKET, SO_RCVBUF,
-                     &rcvbuf, sizeof(rcvbuf));
 
     ret = uv_poll_init(w->check.loop, &w->ring_poll, w->ring.ring_fd);
     if (ret < 0)

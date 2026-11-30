@@ -1235,7 +1235,7 @@ int device_start(wg_device_t *dev) {
         if (ret < 0) {
             /* The writer is the only TX path to the TUN device, so this is
              * fatal rather than a silent degradation. */
-            int rret = tun_reader_destroy(dev->tun_reader);
+            rret = tun_reader_destroy(dev->tun_reader);
             if (rret < 0) {
                 wg_err(dev, "Failed to stop TUN reader: %s", strerror(-rret));
                 return rret;
