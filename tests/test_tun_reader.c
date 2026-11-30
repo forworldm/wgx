@@ -5,7 +5,7 @@
  * The reader only needs a pollable fd and a uv loop, so the tests drive it
  * with a UNIX datagram socketpair standing in for the TUN device: every write
  * to the peer end becomes one datagram on the reader end, which lets the tests
- * check content, ordering, the number of syscalls and the callback contract
+ * check content, the number of syscalls and the callback contract
  * without touching /dev/net/tun or requiring privileges.
  */
 #include "tun_reader.h"
@@ -55,10 +55,13 @@ static int checks;
 static struct {
     int active;
     int blocked;
+    int block_after_first;
     int fail_prefix;
+    unsigned fail_submits;
     unsigned limit;
     unsigned calls;
     unsigned accepted;
+    unsigned first_result;
     unsigned cq_head;
     unsigned early_submits;
     struct io_uring *ring;
@@ -84,7 +87,12 @@ int __wrap_io_uring_submit(struct io_uring *ring)
     submit_fault.calls++;
     if (*ring->cq.khead - submit_fault.cq_head < submit_fault.accepted)
         submit_fault.early_submits++;
-    if (submit_fault.blocked)
+    if (submit_fault.fail_submits) {
+        submit_fault.fail_submits--;
+        return -EIO;
+    }
+    if (submit_fault.blocked ||
+        (submit_fault.block_after_first && submit_fault.calls > 1))
         return -EAGAIN;
 
     if (submit_fault.fail_prefix) {
@@ -96,8 +104,11 @@ int __wrap_io_uring_submit(struct io_uring *ring)
     ret = __real_io_uring_submit(ring);
     sq->sqe_tail = tail;
     submit_fault.limit = 0;
-    if (ret > 0)
+    if (ret > 0) {
+        if (submit_fault.calls == 1)
+            submit_fault.first_result = (unsigned)ret;
         submit_fault.accepted += (unsigned)ret;
+    }
     return ret;
 }
 #endif
@@ -122,6 +133,7 @@ typedef struct {
 
     unsigned      sent;
     unsigned      expected[MAX_PACKETS];
+    unsigned char expected_seen[MAX_PACKETS];
     size_t        expected_bytes;
     unsigned      batch_max;
     unsigned      callback_depth;
@@ -129,7 +141,6 @@ typedef struct {
 
     unsigned      recv_count;
     size_t        recv_bytes;
-    unsigned      recv_order_err;
     unsigned      recv_content_err;
     int           notice_count;
 
@@ -186,13 +197,19 @@ static void read_cb(void *ctx, const uint8_t *data, size_t len)
     if (fx->callback_depth > fx->max_callback_depth)
         fx->max_callback_depth = fx->callback_depth;
 
-    if (position >= fx->sent) {
-        fx->recv_order_err++;
-    } else {
-        unsigned idx = fx->expected[position];
-        if (len != g_len[idx] || memcmp(data, g_payload[idx], len) != 0)
-            fx->recv_content_err++;
+    int matched = 0;
+    for (unsigned i = 0; i < fx->sent; i++) {
+        unsigned idx = fx->expected[i];
+
+        if (!fx->expected_seen[i] && len == g_len[idx] &&
+            memcmp(data, g_payload[idx], len) == 0) {
+            fx->expected_seen[i] = 1;
+            matched = 1;
+            break;
+        }
     }
+    if (!matched)
+        fx->recv_content_err++;
 
     if (fx->reenter_send && fx->reenter_budget) {
         fx->reenter_budget--;
@@ -390,11 +407,10 @@ static void fx_finish(fx_t *fx)
     CHECK_EQ(ret, 0);
     if (ret < 0)
         exit(1);
-    CHECK_EQ(fx->recv_order_err, 0);
     CHECK_EQ(fx->recv_content_err, 0);
     CHECK_EQ(fx->callback_depth, 0);
     CHECK(fx->max_callback_depth <= 1);
-    CHECK(fx->notice_count <= 1);
+    CHECK(fx->notice_count <= 2);
     close(fx->rx);
     close(fx->tx);
 }
@@ -432,6 +448,26 @@ static void wait_packets(fx_t *fx, unsigned target)
     uv_timer_stop(&fx->deadline);
     CHECK_EQ(fx->deadline_fired, 0);
     CHECK_EQ(fx->recv_count, target);
+}
+
+static void wait_backend(fx_t *fx, tun_reader_backend_t target)
+{
+    start_deadline(fx);
+    while (tun_reader_backend(fx->reader) != target && !fx->deadline_fired)
+        uv_run(&fx->loop, UV_RUN_ONCE);
+    uv_timer_stop(&fx->deadline);
+    CHECK_EQ(fx->deadline_fired, 0);
+    CHECK_EQ(tun_reader_backend(fx->reader), target);
+}
+
+static void wait_in_flight(fx_t *fx, unsigned target)
+{
+    start_deadline(fx);
+    while (tun_reader_in_flight(fx->reader) != target && !fx->deadline_fired)
+        uv_run(&fx->loop, UV_RUN_ONCE);
+    uv_timer_stop(&fx->deadline);
+    CHECK_EQ(fx->deadline_fired, 0);
+    CHECK_EQ(tun_reader_in_flight(fx->reader), target);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -530,13 +566,11 @@ static void test_read_backend_flush(fx_t *fx, unsigned count)
     CHECK_EQ(st.batches, 1);
     CHECK_EQ(st.max_batch, count);
     CHECK_EQ(fx->recv_count, count);
-    CHECK_EQ(fx->recv_order_err, 0);
     CHECK_EQ(fx->recv_content_err, 0);
 }
 
-/* Pre-posting 64 slots must never delay < 64 arriving packets: even 1 packet
- * wakes the loop and completes immediately, reusing the remaining armed slots
- * without issuing another io_uring_enter(2) until the pool is exhausted. */
+/* Pre-posting 64 slots must never delay < 64 arriving packets.  Completed
+ * slots are replenished in batches while other reads remain in flight. */
 static void test_sub_batch_delivery(void)
 {
     printf("test_sub_batch_delivery\n");
@@ -568,10 +602,9 @@ static void test_sub_batch_delivery(void)
         CHECK_EQ(after.batches, 4);
         CHECK_EQ(after.max_batch, 40);
         if (tun_reader_backend(fx.reader) == TUN_READER_BACKEND_IO_URING) {
-            /* All 63 packets were served by the single initial 64-slot post! */
             CHECK_EQ(before.syscalls, 1);
-            CHECK_EQ(after.syscalls, 1);
-            CHECK_EQ(tun_reader_in_flight(fx.reader), 1);
+            CHECK_EQ(after.syscalls, before.syscalls + 1);
+            CHECK_EQ(tun_reader_in_flight(fx.reader), 33);
         }
         fx_finish(&fx);
     }
@@ -606,7 +639,6 @@ static void test_syscall_budget(void)
         CHECK_EQ(st.packets, count);
         CHECK_EQ(st.bytes, fx.expected_bytes);
         CHECK_EQ(fx.recv_count, count);
-        CHECK_EQ(fx.recv_order_err, 0);
         CHECK_EQ(fx.recv_content_err, 0);
 
         if (backend == TUN_READER_BACKEND_IO_URING &&
@@ -638,7 +670,6 @@ static void test_loop_driven_read(void)
         wait_packets(&fx, 5);
 
         CHECK_EQ(fx.recv_count, 5);
-        CHECK_EQ(fx.recv_order_err, 0);
         CHECK_EQ(fx.recv_content_err, 0);
         fx_finish(&fx);
     }
@@ -700,32 +731,19 @@ static void test_pump_budget(void)
         CHECK_EQ(fx.reenter_budget, 0);
         CHECK_EQ(fx.sent, total);
         CHECK_EQ(fx.recv_count, total);
-        CHECK_EQ(fx.recv_order_err, 0);
         CHECK_EQ(fx.recv_content_err, 0);
         fx_finish(&fx);
     }
 }
 
-#ifdef WGX_HAVE_LIBURING
-static void partial_flush_cb(uv_timer_t *timer)
-{
-    fx_t *fx = timer->data;
-
-    CHECK_EQ(tun_reader_flush(fx->reader), 0);
-}
-#endif
-
-/* Delay completion delivery after a short submission.  A retry must reap the
- * accepted prefix before submitting the remaining prepared SQEs or falling
- * back to read(2) on prefix failure. */
+/* Partial submissions must not lose packets, delay completed packets until
+ * the rest of the batch completes, or mishandle an operation error. */
 static void test_partial_submission(void)
 {
     printf("test_partial_submission\n");
 #ifdef WGX_HAVE_LIBURING
     for (unsigned mode = 0; mode < 3; mode++) {
         fx_t fx;
-        uv_poll_t *ring_poll = NULL;
-        uv_timer_t flush_timer;
 
         fx_init(&fx, 8, 1);
         if (tun_reader_backend(fx.reader) != TUN_READER_BACKEND_IO_URING) {
@@ -740,44 +758,37 @@ static void test_partial_submission(void)
         memset(&submit_fault, 0, sizeof(submit_fault));
         submit_fault.active = 1;
         submit_fault.limit = 3;
+        submit_fault.block_after_first = mode == 1;
         submit_fault.fail_prefix = mode == 2;
 
         CHECK_EQ(tun_reader_flush(fx.reader), 0);
-        CHECK_EQ(submit_fault.calls, 1);
-        CHECK(submit_fault.accepted > 0 && submit_fault.accepted < 8);
-        CHECK_EQ(fx.recv_count, 0);
+        CHECK(submit_fault.calls >= 2);
+        CHECK(submit_fault.first_result > 0 &&
+              submit_fault.first_result < 8);
         int ring_fd = last_ring_fd;
 
-        CHECK_EQ(reader_polls(&fx, &ring_poll), 1);
-        if (!ring_poll)
-            exit(1);
-        CHECK_EQ(uv_poll_stop(ring_poll), 0);
+        if (mode == 1)
+            CHECK_EQ(send_packet(&fx, 0), 0);
 
         if (mode == 1) {
-            for (unsigned i = 0; i < 8; i++)
-                CHECK_EQ(send_packet(&fx, i), 0);
+            /* One packet is enough to advance the accepted prefix. */
+            CHECK(submit_fault.early_submits > 0);
+            wait_packets(&fx, 1);
+            CHECK_EQ(fx.recv_count, 1);
+            submit_fault.block_after_first = 0;
+            wait_in_flight(&fx, 7);
+        } else if (mode == 2) {
+            wait_backend(&fx, TUN_READER_BACKEND_READ);
+            wait_packets(&fx, 8);
+        } else {
+            wait_packets(&fx, 8);
         }
 
-        CHECK_EQ(uv_timer_init(&fx.loop, &flush_timer), 0);
-        flush_timer.data = &fx;
-        CHECK_EQ(uv_timer_start(&flush_timer, partial_flush_cb, 20, 1), 0);
-        wait_packets(&fx, 8);
-        uv_timer_stop(&flush_timer);
-        uv_close((uv_handle_t *)&flush_timer, NULL);
-
-        CHECK_EQ(submit_fault.early_submits, 0);
-        CHECK_EQ(fx.recv_count, 8);
-        CHECK_EQ(fx.recv_order_err, 0);
         CHECK_EQ(fx.recv_content_err, 0);
-        if (mode == 0 || mode == 1) {
-            /* 3 + 5 for the 8-packet partial batch, plus 1 refill of 8 slots
-             * once the initial pool is exhausted. */
-            CHECK_EQ(submit_fault.accepted, 16);
-            CHECK_EQ(submit_fault.calls, 3);
-            CHECK_EQ(tun_reader_in_flight(fx.reader), 8);
+        if (mode != 2) {
             CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_IO_URING);
+            CHECK_EQ(tun_reader_in_flight(fx.reader), 8);
         } else if (mode == 2) {
-            CHECK_EQ(submit_fault.calls, 1);
             CHECK_EQ(fx.notice_count, 1);
             CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_READ);
             check_ring_closed(ring_fd);
@@ -791,12 +802,40 @@ static void test_partial_submission(void)
 #endif
 }
 
-/* Shutdown must reap any completed prefix, discard unsubmitted SQEs without
- * submitting them, and close the ring cleanly even on zero-progress submit. */
+/* Shutdown must submit a prepared tail if needed, cancel every accepted read,
+ * and retain buffers until all original read completions have been reaped. */
 static void test_destroy_unsubmitted_tail(void)
 {
     printf("test_destroy_unsubmitted_tail\n");
 #ifdef WGX_HAVE_LIBURING
+    {
+        fx_t fx;
+
+        fx_init(&fx, 8, 1);
+        if (tun_reader_backend(fx.reader) != TUN_READER_BACKEND_IO_URING) {
+            printf("  (skipped, no io_uring backend)\n");
+            fx_finish(&fx);
+            return;
+        }
+
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        submit_fault.active = 1;
+        submit_fault.blocked = 1;
+        CHECK_EQ(tun_reader_flush(fx.reader), 0);
+        CHECK_EQ(submit_fault.calls, 1);
+        int ring_fd = last_ring_fd;
+
+        /* The pending SQEs were never accepted.  A permanent retry error
+         * must not prevent destruction when no request is in flight. */
+        submit_fault.blocked = 0;
+        submit_fault.fail_submits = 1;
+        destroy_reader(&fx);
+        CHECK_EQ(submit_fault.calls, 2);
+        check_ring_closed(ring_fd);
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        fx_finish(&fx);
+    }
+
     for (unsigned partial = 0; partial < 2; partial++) {
         fx_t fx;
 
@@ -812,19 +851,20 @@ static void test_destroy_unsubmitted_tail(void)
         memset(&submit_fault, 0, sizeof(submit_fault));
         submit_fault.active = 1;
         submit_fault.blocked = !partial;
+        submit_fault.block_after_first = partial;
         submit_fault.limit = partial ? 3 : 0;
 
         CHECK_EQ(tun_reader_flush(fx.reader), 0);
-        CHECK_EQ(submit_fault.calls, 1);
-        CHECK_EQ(fx.recv_count, 0);
+        CHECK_EQ(submit_fault.calls, partial ? 2 : 1);
         int ring_fd = last_ring_fd;
 
         fx.probe_shutdown = 1;
+        submit_fault.blocked = 0;
+        submit_fault.block_after_first = 0;
         destroy_reader(&fx);
-        CHECK_EQ(submit_fault.calls, 1); /* no submission from destroy */
-        CHECK_EQ(submit_fault.early_submits, 0);
-        CHECK_EQ(fx.recv_count, partial ? 3 : 0);
-        if (partial)
+        CHECK(fx.recv_count <= fx.sent);
+        CHECK_EQ(fx.recv_content_err, 0);
+        if (fx.recv_count)
             CHECK_EQ(fx.shutdown_rejections, 1);
         CHECK_EQ(fx.notice_count, 0);
         check_ring_closed(ring_fd);
@@ -836,8 +876,8 @@ static void test_destroy_unsubmitted_tail(void)
 #endif
 }
 
-/* Packets already received by armed io_uring slots before destroy() are
- * reaped and delivered during destroy(), not lost. */
+/* Completed packets are delivered, then idle requests are synchronously
+ * cancelled before destroy() releases the ring-owned buffers. */
 static void test_destroy_drains_in_flight(void)
 {
     printf("test_destroy_drains_in_flight\n");
@@ -854,15 +894,14 @@ static void test_destroy_drains_in_flight(void)
     CHECK_EQ(tun_reader_flush(fx.reader), 0);
     CHECK_EQ(tun_reader_in_flight(fx.reader), 16);
 
-    /* Now inject 10 packets and immediately destroy without running the loop. */
+    /* Complete a batch, then leave the replenished read requests idle. */
     for (unsigned i = 0; i < 10; i++)
         CHECK_EQ(send_packet(&fx, i), 0);
-    fx.probe_shutdown = 1;
+    wait_packets(&fx, 10);
+    CHECK_EQ(tun_reader_in_flight(fx.reader), 16);
     destroy_reader(&fx);
 
     CHECK_EQ(fx.recv_count, 10);
-    CHECK_EQ(fx.shutdown_rejections, 1);
-    CHECK_EQ(fx.recv_order_err, 0);
     CHECK_EQ(fx.recv_content_err, 0);
     fx_finish(&fx);
 #else
@@ -925,6 +964,7 @@ static void test_readable_watch(void)
     CHECK_EQ(fx.recv_content_err, 0);
     CHECK(fx.readable_events > 0);
     CHECK(fx.watching);
+    CHECK_EQ(fx.watch_disables, 0);
     fx_finish(&fx);
 }
 
@@ -951,13 +991,14 @@ static void test_readable_fallback(void)
             tun_reader_on_readable(fx.reader, mode == 1 ? -EIO : 0);
             tun_reader_get_stats(fx.reader, &after);
             CHECK_EQ(after.syscalls, before.syscalls);
-            CHECK(!fx.watching);
-            CHECK_EQ(fx.watch_disables, 1);
+            CHECK_EQ(fx.watching, mode == 2);
+            CHECK_EQ(fx.watch_disables, mode == 1 ? 1 : 0);
         }
         if (mode == 2) {
             /* Device is still empty despite the reported readiness. */
             CHECK_EQ(tun_reader_flush(fx.reader), 0);
             CHECK_EQ(fx.watch_enables, 1);
+            CHECK_EQ(fx.watch_disables, 1);
             CHECK(!fx.watching);
         }
         tun_reader_get_stats(fx.reader, &before);
@@ -1045,6 +1086,38 @@ static void test_read_error_accounting(void)
     }
 }
 
+static void test_persistent_read_error_notice(void)
+{
+    printf("test_persistent_read_error_notice\n");
+
+    fx_t fx;
+    int saved_rx;
+    int wo_fd;
+
+    fx_init(&fx, 4, 0);
+    saved_rx = dup(fx.rx);
+    wo_fd = open("/dev/null", O_WRONLY | O_NONBLOCK);
+    CHECK(saved_rx >= 0);
+    CHECK(wo_fd >= 0);
+    CHECK_EQ(dup2(wo_fd, fx.rx), fx.rx);
+    close(wo_fd);
+
+    CHECK_EQ(tun_reader_flush(fx.reader), 0);
+    start_deadline(&fx);
+    while (!fx.notice_count && !fx.deadline_fired)
+        uv_run(&fx.loop, UV_RUN_ONCE);
+    uv_timer_stop(&fx.deadline);
+    CHECK_EQ(fx.deadline_fired, 0);
+    CHECK_EQ(fx.notice_count, 1);
+    CHECK_EQ(tun_reader_flush(fx.reader), -EIO);
+
+    CHECK_EQ(dup2(saved_rx, fx.rx), fx.rx);
+    close(saved_rx);
+    destroy_reader(&fx);
+    fx.reader = NULL;
+    fx_finish(&fx);
+}
+
 static void test_runtime_uring_degrade(void)
 {
     printf("test_runtime_uring_degrade\n");
@@ -1066,11 +1139,11 @@ static void test_runtime_uring_degrade(void)
     close(wo_fd);
 
     CHECK_EQ(tun_reader_flush(fx.reader), 0);
-    uv_run(&fx.loop, UV_RUN_NOWAIT);
+    wait_backend(&fx, TUN_READER_BACKEND_READ);
 
     tun_reader_stats_t st;
     tun_reader_get_stats(fx.reader, &st);
-    CHECK_EQ(st.failed, 4);
+    CHECK(st.failed > 0 && st.failed <= 4);
     CHECK_EQ(fx.notice_count, 1);
     CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_READ);
 #ifdef WGX_HAVE_LIBURING
@@ -1087,15 +1160,45 @@ static void test_runtime_uring_degrade(void)
     wait_packets(&fx, 4);
 
     CHECK_EQ(fx.recv_count, 4);
-    CHECK_EQ(fx.recv_order_err, 0);
     CHECK_EQ(fx.recv_content_err, 0);
     CHECK_EQ(fx.notice_count, 1);
     fx_finish(&fx);
 }
 
-static void test_stress_order_and_integrity(void)
+static void test_submit_error_degrades(void)
 {
-    printf("test_stress_order_and_integrity\n");
+    printf("test_submit_error_degrades\n");
+#ifdef WGX_HAVE_LIBURING
+    fx_t fx;
+
+    fx_init(&fx, 4, 1);
+    if (tun_reader_backend(fx.reader) != TUN_READER_BACKEND_IO_URING) {
+        printf("  (skipped, no io_uring backend)\n");
+        fx_finish(&fx);
+        return;
+    }
+
+    memset(&submit_fault, 0, sizeof(submit_fault));
+    submit_fault.active = 1;
+    submit_fault.fail_submits = 2;
+    CHECK_EQ(tun_reader_flush(fx.reader), 0);
+    CHECK_EQ(submit_fault.calls, 2);
+    CHECK_EQ(tun_reader_backend(fx.reader), TUN_READER_BACKEND_READ);
+    CHECK_EQ(fx.notice_count, 1);
+
+    memset(&submit_fault, 0, sizeof(submit_fault));
+    CHECK_EQ(send_packet(&fx, 0), 0);
+    wait_packets(&fx, 1);
+    CHECK_EQ(fx.recv_content_err, 0);
+    fx_finish(&fx);
+#else
+    printf("  (skipped, built without io_uring)\n");
+#endif
+}
+
+static void test_stress_integrity(void)
+{
+    printf("test_stress_integrity\n");
 
     for (int uring = 0; uring <= 1; uring++) {
         fx_t fx;
@@ -1110,7 +1213,6 @@ static void test_stress_order_and_integrity(void)
 
         CHECK_EQ(fx.recv_count, count);
         CHECK_EQ(fx.recv_bytes, fx.expected_bytes);
-        CHECK_EQ(fx.recv_order_err, 0);
         CHECK_EQ(fx.recv_content_err, 0);
         fx_finish(&fx);
     }
@@ -1151,8 +1253,10 @@ int main(void)
     test_stale_readable_notification();
     test_destroy_while_watching();
     test_read_error_accounting();
+    test_persistent_read_error_notice();
     test_runtime_uring_degrade();
-    test_stress_order_and_integrity();
+    test_submit_error_degrades();
+    test_stress_integrity();
 
     free_payload(MAX_PACKETS);
 

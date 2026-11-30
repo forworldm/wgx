@@ -9,15 +9,12 @@
  * Batching therefore uses one of two backends:
  *
  *   - read(2), one syscall per packet              (always available)
- *   - io_uring IORING_OP_READ, pre-posted slots    (liburing >= 2.0)
+ *   - io_uring IORING_OP_READ, pre-posted slots
  *
- * With the io_uring backend, up to `batch_max` independent IORING_OP_READ
- * requests are pre-posted to the ring.  Because the requests are not linked
- * with IOSQE_IO_LINK (variable-length IP packets produce short reads that
- * would cancel a linked chain), even a single arriving packet completes its
- * CQE immediately and wakes the loop without waiting for the remaining slots
- * to fill.  When a burst arrives, all ready CQEs are reaped in one pass and
- * the freed slots are replenished in a single io_uring_enter(2).
+ * With the io_uring backend, up to `batch_max` IORING_OP_READ requests are
+ * submitted together.  Freed slots are replenished in one batch when the
+ * in-flight pool reaches its low-water mark.  Packets may be delivered in
+ * completion order, which is not guaranteed to match TUN dequeue order.
  *
  * Ownership rules
  *   - Packet buffers are owned by the reader.  The `data` pointer passed to
@@ -42,8 +39,8 @@ typedef struct tun_reader tun_reader_t;
  * until the callback returns; `len` is the packet size in bytes (> 0). */
 typedef void (*tun_reader_read_cb)(void *ctx, const uint8_t *data, size_t len);
 
-/* Reporting hook for backend degradation, called at most once per reader when
- * io_uring is abandoned at runtime.  The reader keeps working through read(). */
+/* Reporting hook for runtime backend degradation and terminal reader errors.
+ * A degradation notification may be followed by a separate terminal error. */
 typedef void (*tun_reader_notice_cb)(void *ctx, int reason);
 
 /* Enable/disable readable interest on the caller's existing TUN poll handle.
@@ -83,9 +80,10 @@ typedef struct tun_reader_config {
 /* Create a reader.
  *
  * Returns 0 and stores the reader in *out on success, a negative errno on
- * failure (*out is then NULL).  A missing liburing, a kernel without io_uring
- * and an unsupported opcode are not errors: the reader falls back to the
- * read() backend and reports it through tun_reader_backend(). */
+ * failure (*out is then NULL).  A missing liburing, a kernel without the
+ * required cancellation support, or an unsupported opcode are not errors:
+ * the reader falls back to the read() backend and reports it through
+ * tun_reader_backend(). */
 int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg);
 
 /* Backend in use, or TUN_READER_BACKEND_READ for a destroyed reader. */
@@ -95,8 +93,8 @@ tun_reader_backend_t tun_reader_backend(const tun_reader_t *reader);
  *
  * Normally embedded libuv handles drive the reader.  This entry point requests
  * immediate progress without bypassing empty-device waits.  Calls from a
- * reader callback do not recurse.  Returns 0, or a negative errno from a
- * suspended backend. */
+ * reader callback do not recurse.  Returns 0, or -EIO if a terminal reader
+ * error has suspended processing. */
 int tun_reader_flush(tun_reader_t *reader);
 
 /* Report a readable event (status == 0) or poll error (negative status) from
@@ -112,8 +110,10 @@ void tun_reader_get_stats(const tun_reader_t *reader, tun_reader_stats_t *out);
 
 /* Destroy the reader.
  *
- * Any already-completed io_uring CQEs are reaped and delivered in order, and
- * remaining pre-posted kernel requests are cancelled by closing the ring.
- * Must not be called from a reader callback (-EBUSY, with no side effects).
- * Returns 0 on success and a negative errno on failure. */
+ * Remaining io_uring requests are explicitly cancelled and reaped before
+ * their buffers or reader storage are released.  This shutdown-only operation
+ * may wait up to five seconds for
+ * cancellation to finish; on failure it returns an error and retains storage
+ * so the caller can retry or terminate safely.  Must not be called from a
+ * reader callback (-EBUSY, with no side effects). */
 int tun_reader_destroy(tun_reader_t *reader);

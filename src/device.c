@@ -213,10 +213,10 @@ static void tun_write_done(void *ctx, void *packet, int result) {
     rx_buffer_release(dev, packet);
 }
 
-/* The reader dropped io_uring at runtime; it keeps working through read(2). */
+/* Report reader degradation or a terminal read failure. */
 static void tun_read_notice(void *ctx, int reason) {
     wg_device_t *dev = ctx;
-    wg_err(dev, "TUN reader io_uring disabled (%s), using read()", strerror(-reason));
+    wg_err(dev, "TUN reader error: %s", strerror(-reason));
 }
 
 /* The writer dropped io_uring at runtime; it keeps working through write(2). */
@@ -1235,7 +1235,11 @@ int device_start(wg_device_t *dev) {
         if (ret < 0) {
             /* The writer is the only TX path to the TUN device, so this is
              * fatal rather than a silent degradation. */
-            tun_reader_destroy(dev->tun_reader);
+            int rret = tun_reader_destroy(dev->tun_reader);
+            if (rret < 0) {
+                wg_err(dev, "Failed to stop TUN reader: %s", strerror(-rret));
+                return rret;
+            }
             dev->tun_reader = NULL;
             wg_err(dev, "Failed to create TUN writer: %s", strerror(-ret));
             return ret;
