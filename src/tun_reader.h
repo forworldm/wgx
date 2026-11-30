@@ -35,9 +35,21 @@ struct uv_loop_s;
 
 typedef struct tun_reader tun_reader_t;
 
+typedef struct tun_reader_packet {
+    const uint8_t *data;
+    size_t         len;
+} tun_reader_packet_t;
+
 /* Invoked once for each packet read from the TUN device.  `data` is valid
  * until the callback returns; `len` is the packet size in bytes (> 0). */
 typedef void (*tun_reader_read_cb)(void *ctx, const uint8_t *data, size_t len);
+
+/* Invoked once for each non-empty delivery wave.  Packet data is valid until
+ * the callback returns.  In the io_uring backend, packet order is completion
+ * order and is not guaranteed to match TUN dequeue order. */
+typedef void (*tun_reader_batch_read_cb)(void *ctx,
+                                         const tun_reader_packet_t *packets,
+                                         size_t count);
 
 /* Reporting hook for runtime backend degradation and terminal reader errors.
  * A degradation notification may be followed by a separate terminal error. */
@@ -57,7 +69,7 @@ typedef enum {
 } tun_reader_backend_t;
 
 typedef struct tun_reader_stats {
-    uint64_t packets;   /* packets delivered to the read callback */
+    uint64_t packets;   /* packets delivered through either read callback */
     uint64_t bytes;     /* total packet bytes delivered */
     uint64_t failed;    /* non-transient read errors observed */
     uint64_t batches;   /* delivery rounds with at least one packet */
@@ -68,7 +80,8 @@ typedef struct tun_reader_stats {
 typedef struct tun_reader_config {
     struct uv_loop_s    *loop;
     int                  fd;             /* TUN fd, must be O_NONBLOCK */
-    tun_reader_read_cb   read;           /* required */
+    tun_reader_read_cb   read;           /* required unless read_batch is set */
+    tun_reader_batch_read_cb read_batch; /* optional; preferred over read */
     tun_reader_notice_cb notice;         /* optional */
     void                *ctx;            /* passed to callbacks */
     unsigned             batch_max;      /* 0 -> 64; pre-posted slot count */

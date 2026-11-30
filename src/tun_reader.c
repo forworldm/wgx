@@ -82,6 +82,7 @@ struct tun_reader {
     int                  fd;
     void                *ctx;
     tun_reader_read_cb   read;
+    tun_reader_batch_read_cb read_batch;
     tun_reader_notice_cb notice;
     tun_reader_watch_cb  watch_readable;
 
@@ -94,6 +95,7 @@ struct tun_reader {
     unsigned      *prep_queue;
     unsigned      *reap_queue;
     unsigned      *deliver_batch;
+    tun_reader_packet_t *packet_batch;
     uint8_t       *bufs;
 
     unsigned batch_max;  /* power of two */
@@ -215,11 +217,22 @@ static void discard_prepared(tun_reader_t *r)
 }
 #endif
 
-static void deliver_packet(tun_reader_t *r, const uint8_t *data, size_t len)
+static void deliver_packets(tun_reader_t *r, size_t count)
 {
-    r->stats.packets++;
-    r->stats.bytes += len;
-    r->read(r->ctx, data, len);
+    if (r->read_batch) {
+        for (size_t i = 0; i < count; i++) {
+            r->stats.packets++;
+            r->stats.bytes += r->packet_batch[i].len;
+        }
+        r->read_batch(r->ctx, r->packet_batch, count);
+        return;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        r->stats.packets++;
+        r->stats.bytes += r->packet_batch[i].len;
+        r->read(r->ctx, r->packet_batch[i].data, r->packet_batch[i].len);
+    }
 }
 
 static void report_reader_failure(tun_reader_t *r, int reason)
@@ -378,8 +391,10 @@ static void read_backend_step(tun_reader_t *r)
     r->delivering = 1;
     for (unsigned i = 0; i < n; i++) {
         unsigned idx = r->deliver_batch[i];
-        deliver_packet(r, r->slots[idx].buf, (size_t)r->slots[idx].result);
+        r->packet_batch[i].data = r->slots[idx].buf;
+        r->packet_batch[i].len = (size_t)r->slots[idx].result;
     }
+    deliver_packets(r, n);
     r->delivering = 0;
     if (terminal_error)
         report_reader_failure(r, terminal_error);
@@ -533,13 +548,16 @@ static void ring_finish_reaped(tun_reader_t *r)
     if (valid)
         note_batch(r, valid);
 
+    valid = 0;
     for (unsigned i = 0; i < count; i++) {
         unsigned idx = r->deliver_batch[i];
         int res = r->slots[idx].result;
 
         if (res > 0) {
             read_progress(r);
-            deliver_packet(r, r->slots[idx].buf, (size_t)res);
+            r->packet_batch[valid].data = r->slots[idx].buf;
+            r->packet_batch[valid].len = (size_t)res;
+            valid++;
         } else if (res == 0 || is_transient(res) || res == -ECANCELED) {
             /* The slot is returned below and resubmitted by ring_step(). */
         } else {
@@ -548,6 +566,8 @@ static void ring_finish_reaped(tun_reader_t *r)
                 fatal = res;
         }
     }
+    if (valid)
+        deliver_packets(r, valid);
     r->delivering = 0;
 
     for (unsigned i = 0; i < count; i++)
@@ -908,14 +928,15 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
 {
     tun_reader_t *r;
     unsigned batch_max;
-    size_t slots_bytes, idx_bytes, bufs_bytes, total_size;
+    size_t slots_bytes, idx_bytes, packet_bytes, bufs_bytes, total_size;
     uint8_t *mem;
     int ret;
 
     if (!out)
         return -EINVAL;
     *out = NULL;
-    if (!cfg || !cfg->loop || cfg->fd < 0 || !cfg->read)
+    if (!cfg || !cfg->loop || cfg->fd < 0 ||
+        (!cfg->read && !cfg->read_batch))
         return -EINVAL;
 
     int flags = fcntl(cfg->fd, F_GETFL);
@@ -932,8 +953,10 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
 
     slots_bytes = (size_t)batch_max * sizeof(tun_rd_slot_t);
     idx_bytes = (size_t)batch_max * sizeof(unsigned);
+    packet_bytes = (size_t)batch_max * sizeof(tun_reader_packet_t);
     bufs_bytes = (size_t)batch_max * TUN_READER_MAX_PACKET;
-    total_size = sizeof(tun_reader_t) + slots_bytes + 4u * idx_bytes + bufs_bytes;
+    total_size = sizeof(tun_reader_t) + slots_bytes + 4u * idx_bytes +
+                 packet_bytes + bufs_bytes;
 
     r = calloc(1, total_size);
     if (!r)
@@ -950,11 +973,14 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
     mem += idx_bytes;
     r->deliver_batch = (unsigned *)mem;
     mem += idx_bytes;
+    r->packet_batch = (tun_reader_packet_t *)mem;
+    mem += packet_bytes;
     r->bufs = mem;
 
     r->fd = cfg->fd;
     r->ctx = cfg->ctx;
     r->read = cfg->read;
+    r->read_batch = cfg->read_batch;
     r->notice = cfg->notice;
     r->watch_readable = cfg->watch_readable;
     r->retry_ms = TUN_READER_RETRY_MS;

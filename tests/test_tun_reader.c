@@ -142,6 +142,9 @@ typedef struct {
     unsigned      recv_count;
     size_t        recv_bytes;
     unsigned      recv_content_err;
+    unsigned      batch_callbacks;
+    unsigned      batch_packets;
+    unsigned      batch_max_count;
     int           notice_count;
 
     int           reenter_send;
@@ -187,17 +190,12 @@ static void free_payload(unsigned max)
 
 static int send_packet(fx_t *fx, unsigned idx);
 
-static void read_cb(void *ctx, const uint8_t *data, size_t len)
+static unsigned record_packet(fx_t *fx, const uint8_t *data, size_t len)
 {
-    fx_t *fx = ctx;
     unsigned position = fx->recv_count++;
+    int matched = 0;
 
     fx->recv_bytes += len;
-    fx->callback_depth++;
-    if (fx->callback_depth > fx->max_callback_depth)
-        fx->max_callback_depth = fx->callback_depth;
-
-    int matched = 0;
     for (unsigned i = 0; i < fx->sent; i++) {
         unsigned idx = fx->expected[i];
 
@@ -210,6 +208,17 @@ static void read_cb(void *ctx, const uint8_t *data, size_t len)
     }
     if (!matched)
         fx->recv_content_err++;
+    return position;
+}
+
+static void read_cb(void *ctx, const uint8_t *data, size_t len)
+{
+    fx_t *fx = ctx;
+    unsigned position = record_packet(fx, data, len);
+
+    fx->callback_depth++;
+    if (fx->callback_depth > fx->max_callback_depth)
+        fx->max_callback_depth = fx->callback_depth;
 
     if (fx->reenter_send && fx->reenter_budget) {
         fx->reenter_budget--;
@@ -231,6 +240,26 @@ static void read_cb(void *ctx, const uint8_t *data, size_t len)
         fx->shutdown_rejections++;
     }
 
+    fx->callback_depth--;
+}
+
+static void batch_read_cb(void *ctx, const tun_reader_packet_t *packets,
+                          size_t count)
+{
+    fx_t *fx = ctx;
+
+    fx->batch_callbacks++;
+    if (!count || count > fx->batch_max)
+        fx->recv_content_err++;
+    if (count > fx->batch_max_count)
+        fx->batch_max_count = (unsigned)count;
+
+    fx->callback_depth++;
+    if (fx->callback_depth > fx->max_callback_depth)
+        fx->max_callback_depth = fx->callback_depth;
+    for (size_t i = 0; i < count; i++)
+        record_packet(fx, packets[i].data, packets[i].len);
+    fx->batch_packets += (unsigned)count;
     fx->callback_depth--;
 }
 
@@ -281,8 +310,8 @@ static void deadline_cb(uv_timer_t *handle)
     uv_stop(&fx->loop);
 }
 
-static void fx_init_mode(fx_t *fx, unsigned batch_max, int use_io_uring,
-                         int watch_readable)
+static void fx_init_mode_ex(fx_t *fx, unsigned batch_max, int use_io_uring,
+                            int watch_readable, int use_batch_callback)
 {
     int sv[2];
     int sndbuf = 4 * 1024 * 1024;
@@ -322,7 +351,8 @@ static void fx_init_mode(fx_t *fx, unsigned batch_max, int use_io_uring,
     tun_reader_config_t cfg = {
         .loop = &fx->loop,
         .fd = fx->rx,
-        .read = read_cb,
+        .read = use_batch_callback ? NULL : read_cb,
+        .read_batch = use_batch_callback ? batch_read_cb : NULL,
         .notice = notice_cb,
         .ctx = fx,
         .batch_max = batch_max,
@@ -338,7 +368,18 @@ static void fx_init_mode(fx_t *fx, unsigned batch_max, int use_io_uring,
 
 static void fx_init(fx_t *fx, unsigned batch_max, int use_io_uring)
 {
-    fx_init_mode(fx, batch_max, use_io_uring, 0);
+    fx_init_mode_ex(fx, batch_max, use_io_uring, 0, 0);
+}
+
+static void fx_init_mode(fx_t *fx, unsigned batch_max, int use_io_uring,
+                         int watch_readable)
+{
+    fx_init_mode_ex(fx, batch_max, use_io_uring, watch_readable, 0);
+}
+
+static void fx_init_batch(fx_t *fx, unsigned batch_max, int use_io_uring)
+{
+    fx_init_mode_ex(fx, batch_max, use_io_uring, 0, 1);
 }
 
 #ifdef WGX_HAVE_LIBURING
@@ -567,6 +608,46 @@ static void test_read_backend_flush(fx_t *fx, unsigned count)
     CHECK_EQ(st.max_batch, count);
     CHECK_EQ(fx->recv_count, count);
     CHECK_EQ(fx->recv_content_err, 0);
+}
+
+/* The batch callback is preferred over the per-packet callback and receives
+ * every packet from each non-empty delivery wave in one bounded view. */
+static void test_batch_callback(void)
+{
+    printf("test_batch_callback\n");
+
+    for (int uring = 0; uring <= 1; uring++) {
+        fx_t fx;
+        tun_reader_stats_t st;
+
+        fx_init_batch(&fx, 8, uring);
+        CHECK_EQ(fx.recv_count, 0);
+        CHECK_EQ(fx.batch_callbacks, 0);
+
+        CHECK_EQ(send_packet(&fx, 0), 0);
+        wait_packets(&fx, 1);
+        CHECK(fx.batch_callbacks > 0);
+        unsigned callbacks_after_first = fx.batch_callbacks;
+
+        for (unsigned i = 1; i < 8; i++)
+            CHECK_EQ(send_packet(&fx, i), 0);
+        wait_packets(&fx, 8);
+
+        CHECK(fx.batch_callbacks > callbacks_after_first);
+        CHECK_EQ(fx.batch_packets, 8);
+        CHECK(fx.batch_max_count > 0);
+        CHECK(fx.batch_max_count <= fx.batch_max);
+        CHECK_EQ(fx.recv_bytes, fx.expected_bytes);
+        CHECK_EQ(fx.recv_content_err, 0);
+        CHECK_EQ(fx.max_callback_depth, 1);
+
+        tun_reader_get_stats(fx.reader, &st);
+        CHECK_EQ(st.packets, 8);
+        CHECK_EQ(st.bytes, fx.expected_bytes);
+        CHECK_EQ(st.batches, fx.batch_callbacks);
+        CHECK_EQ(st.max_batch, fx.batch_max_count);
+        fx_finish(&fx);
+    }
 }
 
 /* Pre-posting 64 slots must never delay < 64 arriving packets.  Completed
@@ -1291,6 +1372,7 @@ int main(void)
         fx_finish(&fx);
     }
 
+    test_batch_callback();
     test_sub_batch_delivery();
     test_syscall_budget();
     test_loop_driven_read();
