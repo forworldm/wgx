@@ -4,8 +4,8 @@
  *
  * The writer exists to cut the number of TUN related syscalls in the fast
  * path.  Decrypted packets are queued by the WireGuard receive path and
- * drained from the event loop, either when a batch is full or when the loop
- * reaches its I/O phase.  A drained batch is handed to one of two backends:
+ * drained in bounded rounds after the loop's I/O phase.  A drained batch is
+ * handed to one of two backends:
  *
  *   - write(2), one syscall per packet             (always available)
  *   - io_uring IORING_OP_WRITE, one syscall per batch   (liburing >= 2.0)
@@ -44,6 +44,13 @@ typedef void (*tun_writer_done_cb)(void *ctx, void *packet, int result);
  * io_uring is abandoned at runtime.  The writer keeps working through write(). */
 typedef void (*tun_writer_notice_cb)(void *ctx, int reason);
 
+/* Enable/disable writable interest on the caller's existing TUN poll handle.
+ * Return 0 or a negative error.  Only change poll interest in this hook; do
+ * not call writer APIs or run the loop here.  Call tun_writer_on_writable()
+ * later from the poll callback.  Without this optional hook,
+ * device backpressure is retried with bounded exponential backoff. */
+typedef int (*tun_writer_watch_cb)(void *ctx, int enabled);
+
 /* Backend actually in use. */
 typedef enum {
     TUN_WRITER_BACKEND_WRITE = 0,     /* one write(2) per packet */
@@ -65,11 +72,12 @@ typedef struct tun_writer_config {
     tun_writer_done_cb   done;            /* required */
     tun_writer_notice_cb notice;          /* optional */
     void                *ctx;             /* passed to both callbacks */
-    unsigned             queue_len;       /* 0 -> 256; must be >= batch_max */
+    unsigned             queue_len;       /* 0 -> 256; max outstanding packets */
     unsigned             batch_max;       /* 0 -> 64 */
     unsigned             ring_entries;    /* 0 -> batch_max (rounded up) */
     int                  use_io_uring;    /* 0 -> force the write() backend */
     unsigned             drain_timeout_ms;/* 0 -> 5000; destroy() drain budget */
+    tun_writer_watch_cb  watch_writable;  /* optional, uses ctx */
 } tun_writer_config_t;
 
 /* Create a writer.
@@ -83,7 +91,8 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg);
 /* Backend in use, or TUN_WRITER_BACKEND_WRITE for a destroyed writer. */
 tun_writer_backend_t tun_writer_backend(const tun_writer_t *writer);
 
-/* Queue a packet of `len` bytes.
+/* Queue a packet of `len` bytes and schedule processing.  This call never
+ * writes packets or delivers completion callbacks.
  *
  * Returns 0 when the packet was accepted, in which case the done callback is
  * guaranteed to run exactly once (possibly during a later tun_writer_flush()
@@ -92,18 +101,25 @@ tun_writer_backend_t tun_writer_backend(const tun_writer_t *writer);
  *   -EINVAL     writer, data or len is invalid
  *   -EMSGSIZE   len exceeds the maximum IP packet size
  *   -ESHUTDOWN  the writer is being destroyed
+ *   -EIO        the backend is suspended after a failure
  *   -ENOBUFS    the queue is full; retry after the loop drained it */
 int tun_writer_enqueue(tun_writer_t *writer, const uint8_t *data, size_t len,
                        void *packet);
 
-/* Flush everything queued right now.
+/* Run one bounded processing round for queued packets and completions.
  *
- * Normally the writer flushes on its own: when a full batch is queued, or at
- * the end of the loop iteration through an embedded uv_check handle.  This
- * entry point is for callers that want an immediate flush, e.g. before a
- * shutdown.  Completions may run inside this call.  Returns 0, or a negative
- * errno from a failing backend. */
+ * Normally an embedded uv_check handle drives the writer; an idle handle
+ * prevents the loop from sleeping while runnable work remains.  This entry
+ * point requests immediate progress without bypassing backpressure waits.
+ * Completions may run inside this call.  Calls from a completion callback do
+ * not recurse.  Remaining work is scheduled for a later loop iteration.
+ * Returns 0, or a negative errno from a failing backend. */
 int tun_writer_flush(tun_writer_t *writer);
+
+/* Report a writable event (status == 0) or poll error (negative status) from
+ * the handle managed by watch_writable.  Only schedules work; never writes or
+ * delivers completions inside the notification. */
+void tun_writer_on_writable(tun_writer_t *writer, int status);
 
 /* Number of packets queued or in flight, i.e. not yet completed. */
 unsigned tun_writer_pending(const tun_writer_t *writer);
@@ -122,6 +138,7 @@ void tun_writer_get_stats(const tun_writer_t *writer, tun_writer_stats_t *out);
  * writer object itself is released from the loop's close callbacks; the
  * pointer must not be used again.
  *
+ * Must not be called from a writer callback (-EBUSY, with no side effects).
  * Returns 0 on success and a negative errno if the kernel side drain failed
  * (-ETIMEDOUT when the budget expired).  In that case completions for the
  * still in-flight packets were *not* delivered: their buffers may still be

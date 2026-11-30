@@ -217,13 +217,22 @@ static void tun_write_notice(void *ctx, int reason) {
     wg_err(dev, "TUN io_uring disabled (%s), using write()", strerror(-reason));
 }
 
+static void on_tun_readable(uv_poll_t *handle, int status, int events);
+
+/* Share the existing TUN poll handle; only watch writability while blocked. */
+static int tun_write_watch(void *ctx, int enabled) {
+    wg_device_t *dev = ctx;
+    int events = UV_READABLE | (enabled ? UV_WRITABLE : 0);
+
+    return uv_poll_start(&dev->tun_poll, events, on_tun_readable);
+}
+
 /* Hand one decrypted packet to the TUN device.
  *
  * When the writer accepts the packet it owns `buf` until the done callback
- * releases it, so the caller must not touch it afterwards.  Otherwise the
- * packet is written synchronously and `buf` stays with the caller.
- * Returns 1 when ownership moved to the writer, 0 when the packet was written
- * directly, and -1 when it was dropped. */
+ * releases it, so the caller must not touch it afterwards.  On rejection,
+ * `buf` stays with the caller.  Never bypass older queued or in-flight writes.
+ * Returns 1 when ownership moved to the writer, -1 when it was dropped. */
 static int tx_to_tun(wg_device_t *dev, wg_rx_buffer_t *buf, size_t len) {
     int ret = tun_writer_enqueue(dev->tun_writer, buf->data, len, buf);
 
@@ -236,19 +245,10 @@ static int tx_to_tun(wg_device_t *dev, wg_rx_buffer_t *buf, size_t len) {
     }
     if (ret == 0)
         return 1;
-    if (ret == -ESHUTDOWN || ret == -EIO || ret == -ENOBUFS) {
-        /* Writer is shutting down or unusable: write the packet directly so
-         * it is not lost. */
-        dev->tun_write_pressure++;
-        if (tun_write(dev->tun_fd, buf->data, len) == (ssize_t)len)
-            return 0;
+    if (ret == -EIO)
         dev->tun_write_errors++;
-        wg_dbg(dev, "TUN write error: %s", strerror(errno));
-        return -1;
-    }
-    /* -EMSGSIZE / -EINVAL: the packet can never be written. */
     dev->tun_write_dropped++;
-    wg_dbg(dev, "Dropped oversized TUN packet: %s", strerror(-ret));
+    wg_dbg(dev, "Dropped TUN packet: %s", strerror(-ret));
     return -1;
 }
 
@@ -1011,8 +1011,9 @@ static void on_udp_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
 /* ---- TUN poll callback ---- */
 static void on_tun_readable(uv_poll_t *handle, int status, int events) {
     wg_device_t *dev = handle->data;
-    (void)events;
-    if (status < 0) return;
+    if (status < 0 || (events & UV_WRITABLE))
+        tun_writer_on_writable(dev->tun_writer, status);
+    if (status < 0 || !(events & UV_READABLE)) return;
 
     uint8_t buf[WG_MAX_MESSAGE_SIZE];
     ssize_t n;
@@ -1174,6 +1175,7 @@ int device_start(wg_device_t *dev) {
             .queue_len = TUN_WRITE_QUEUE_LEN,
             .batch_max = TUN_WRITE_BATCH_MAX,
             .use_io_uring = !(writer_mode && strcmp(writer_mode, "write") == 0),
+            .watch_writable = tun_write_watch,
         };
         int ret = tun_writer_create(&dev->tun_writer, &wcfg);
         if (ret < 0) {

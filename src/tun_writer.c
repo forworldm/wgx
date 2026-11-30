@@ -35,6 +35,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,9 @@
 #define TUN_WRITER_DEFAULT_QUEUE   256u
 #define TUN_WRITER_DEFAULT_BATCH    64u
 #define TUN_WRITER_DEFAULT_DRAIN_MS 5000u
+#define TUN_WRITER_RETRY_MS           1u
+#define TUN_WRITER_RETRY_MAX_MS      64u
+#define TUN_WRITER_PUMP_BATCHES       4u
 
 /* Receive buffer requested for the ring fd: one epoll wakeup can then carry
  * many completion events instead of one wakeup per packet. */
@@ -69,14 +73,28 @@ typedef struct {
     int            reaped; /* completion picked up from the CQ */
 } tun_wr_req_t;
 
+typedef enum {
+    TUN_WR_IDLE,
+    TUN_WR_RUNNABLE,
+    TUN_WR_WAIT_CQ,
+    TUN_WR_WAIT_WRITABLE,
+    TUN_WR_WAIT_RESOURCE,
+    TUN_WR_SUSPENDED,
+    TUN_WR_STOPPING,
+} tun_wr_state_t;
+
 struct tun_writer {
     uv_check_t           check;
+    uv_idle_t            idle;
+    uv_timer_t           retry;
     int                  fd;
     void                *ctx;
     tun_writer_done_cb   done;
     tun_writer_notice_cb notice;
+    tun_writer_watch_cb  watch_writable;
 
     tun_writer_backend_t backend;
+    tun_wr_state_t       state;
     tun_writer_stats_t   stats;
 
     tun_wr_req_t *queue;
@@ -93,20 +111,23 @@ struct tun_writer {
     unsigned submitted;   /* batch packets handed to the kernel */
     unsigned reaped;      /* batch packets with a completion */
 
-    int      stopping;    /* destroy() started: refuse new work */
     int      degraded;    /* io_uring abandoned, use write() */
-    int      suspended;   /* completions lost: no more kernel writes */
-    int      blocked;     /* device was busy: stop this flush round */
+    int      pumping;     /* one bounded processing round is active */
     int      delivering;  /* inside a done callback wave: defer flushes */
+    int      watching;    /* caller has enabled TUN writable interest */
+    int      writable_retry; /* next attempt follows a writable notification */
     int      notice_sent;
-    unsigned closing;     /* outstanding uv handles */
+    unsigned handles;     /* initialized uv handles, including closing ones */
     unsigned drain_ms;
+    unsigned retry_ms;
 
 #ifdef WGX_HAVE_LIBURING
     struct io_uring ring;
     uv_poll_t       ring_poll;
     int             ring_active;
     int             ring_init;
+    int             ring_poll_init;
+    int             ring_prepared;
 #endif
 };
 
@@ -139,7 +160,8 @@ static int normalize(int result, size_t len)
 /* The device queue or the submission ring is full: retry later. */
 static int is_transient(int err)
 {
-    return err == -EAGAIN || err == -ENOBUFS || err == -EBUSY;
+    return err == -EAGAIN || err == -ENOBUFS || err == -EBUSY ||
+           err == -ENOMEM || err == -EINTR;
 }
 
 #ifdef WGX_HAVE_LIBURING
@@ -169,8 +191,76 @@ static void handle_closed(uv_handle_t *handle)
 {
     tun_writer_t *w = handle->data;
 
-    if (--w->closing == 0)
+    if (--w->handles == 0)
         free(w);
+}
+
+static void retry_cb(uv_timer_t *handle);
+static void check_cb(uv_check_t *handle);
+
+static void idle_cb(uv_idle_t *handle)
+{
+    (void)handle; /* Keep poll nonblocking; check_cb does the actual work. */
+}
+
+/* This is the only place that arms normal processing and wait sources. */
+static void update_schedule(tun_writer_t *w)
+{
+    if (w->state != TUN_WR_STOPPING && w->state != TUN_WR_SUSPENDED &&
+        !w->count && !w->batch_count)
+        w->state = TUN_WR_IDLE;
+
+    int watch = w->state == TUN_WR_WAIT_WRITABLE;
+
+    if (watch != w->watching) {
+        int delivering = w->delivering;
+        int ret;
+
+        w->watching = watch;
+        w->delivering = 1;
+        ret = w->watch_writable(w->ctx, watch);
+        w->delivering = delivering;
+        if (ret < 0 && watch) {
+            w->watching = 0;
+            w->state = TUN_WR_WAIT_RESOURCE;
+        }
+    }
+
+    if (w->state == TUN_WR_RUNNABLE) {
+        if (!uv_is_active((const uv_handle_t *)&w->check))
+            uv_check_start(&w->check, check_cb);
+        if (!uv_is_active((const uv_handle_t *)&w->idle))
+            uv_idle_start(&w->idle, idle_cb);
+    } else {
+        check_stop(w);
+        uv_idle_stop(&w->idle);
+    }
+
+    if (w->state == TUN_WR_WAIT_RESOURCE) {
+        if (!uv_is_active((const uv_handle_t *)&w->retry))
+            uv_timer_start(&w->retry, retry_cb, w->retry_ms, 0);
+    } else {
+        uv_timer_stop(&w->retry);
+    }
+}
+
+/* Only an actual TUN write EAGAIN can wait for device writability.  A
+ * readiness notification followed by EAGAIN uses backoff to avoid spinning. */
+static void wait_for_write(tun_writer_t *w, int result)
+{
+    if (w->state == TUN_WR_STOPPING)
+        return;
+    if (result == -EAGAIN && w->watch_writable && !w->writable_retry)
+        w->state = TUN_WR_WAIT_WRITABLE;
+    else
+        w->state = TUN_WR_WAIT_RESOURCE;
+    w->writable_retry = 0;
+}
+
+static void write_progress(tun_writer_t *w)
+{
+    w->retry_ms = TUN_WRITER_RETRY_MS;
+    w->writable_retry = 0;
 }
 
 /* One write(2) for a single packet. */
@@ -179,9 +269,7 @@ static int write_now(tun_writer_t *w, const tun_wr_req_t *req)
     ssize_t ret;
 
     w->stats.syscalls++;
-    do {
-        ret = write(w->fd, req->data, req->len);
-    } while (ret < 0 && errno == EINTR);
+    ret = write(w->fd, req->data, req->len);
 
     if (ret < 0)
         return -errno;
@@ -210,6 +298,9 @@ static void batch_take(tun_writer_t *w, unsigned n)
     w->batch_count = n;
     w->submitted = 0;
     w->reaped = 0;
+#ifdef WGX_HAVE_LIBURING
+    w->ring_prepared = 0;
+#endif
 }
 
 static void batch_reset(tun_writer_t *w)
@@ -217,6 +308,9 @@ static void batch_reset(tun_writer_t *w)
     w->batch_count = 0;
     w->submitted = 0;
     w->reaped = 0;
+#ifdef WGX_HAVE_LIBURING
+    w->ring_prepared = 0;
+#endif
 }
 
 /* Put packets back at the head of the queue, keeping their order, so a busy
@@ -234,16 +328,14 @@ static void requeue(tun_writer_t *w, const tun_wr_req_t *reqs, unsigned n)
 
     for (unsigned i = keep; i < n; i++)
         deliver(w, &reqs[i], -ENOBUFS);
-
-    w->blocked = 1;
 }
 
 /* ------------------------------------------------------------------------- */
 /* write() backend                                                           */
 /* ------------------------------------------------------------------------- */
 
-/* Emit up to batch_max queued packets, one write(2) each. */
-static void write_backend_emit(tun_writer_t *w)
+/* Emit one batch of up to batch_max queued packets, one write(2) each. */
+static void write_backend_emit_one(tun_writer_t *w)
 {
     unsigned n = w->count < w->batch_max ? w->count : w->batch_max;
 
@@ -262,10 +354,13 @@ static void write_backend_emit(tun_writer_t *w)
         w->batch[i].result = write_now(w, &w->batch[i]);
         if (is_transient(w->batch[i].result)) {
             /* Device is full: put this packet and the rest back, in order. */
+            wait_for_write(w, w->batch[i].result);
             requeue(w, &w->batch[i], n - i);
             n = i;
             break;
         }
+        if (w->batch[i].result >= 0)
+            write_progress(w);
     }
 
     /* Detach before delivering: a done callback may enqueue new packets.
@@ -296,8 +391,12 @@ static void degrade(tun_writer_t *w, int reason)
         w->ring_active = 0;
     }
     if (w->notice && !w->notice_sent) {
+        int delivering = w->delivering;
+
         w->notice_sent = 1;
+        w->delivering = 1;
         w->notice(w->ctx, reason);
+        w->delivering = delivering;
     }
 }
 
@@ -322,21 +421,25 @@ static unsigned ring_reap(tun_writer_t *w)
     return n;
 }
 
-/* Wait, bounded by drain_ms, until every submitted packet completed.
- * Returns 0, -ETIMEDOUT, or another negative errno. */
+static int ring_submit_batch(tun_writer_t *w, unsigned n);
+
+/* Shutdown only: complete partial submissions as well as waiting for their
+ * CQEs, using one deadline for the whole in-flight batch. */
 static int ring_drain(tun_writer_t *w)
 {
     struct timespec start;
 
-    if (w->reaped >= w->submitted)
-        return 0;
     clock_gettime(CLOCK_MONOTONIC, &start);
-
-    while (w->reaped < w->submitted) {
+    for (;;) {
         struct timespec now;
         struct pollfd pfd = { .fd = w->ring.ring_fd, .events = POLLIN };
         long long elapsed, left;
-        int ret;
+        int ret, timeout;
+
+        ring_reap(w);
+        if ((!w->ring_prepared || w->submitted == w->batch_count) &&
+            w->reaped == w->submitted)
+            return 0;
 
         clock_gettime(CLOCK_MONOTONIC, &now);
         elapsed = (long long)(now.tv_sec - start.tv_sec) * 1000LL +
@@ -345,80 +448,70 @@ static int ring_drain(tun_writer_t *w)
         if (left <= 0)
             return -ETIMEDOUT;
 
-        w->stats.syscalls++;
-        ret = poll(&pfd, 1, (int)left);
-        if (ret == 0)
-            return -ETIMEDOUT;
-        if (ret < 0) {
-            if (errno == EINTR)
-                continue;
-            return -errno;
+        if (w->ring_prepared && w->submitted < w->batch_count) {
+            ret = ring_submit_batch(w, w->batch_count);
+            if (ret < 0 && !is_transient(ret))
+                return ret;
+            ring_reap(w);
+            if (w->submitted == w->batch_count && w->reaped == w->submitted)
+                return 0;
         }
-        ring_reap(w);
+
+        /* A partially submitted link may not produce CQEs until its tail
+         * is submitted.  Wake periodically to retry the remaining SQEs. */
+        timeout = left > INT_MAX ? INT_MAX : (int)left;
+        if (w->submitted < w->batch_count && timeout > (int)TUN_WRITER_RETRY_MS)
+            timeout = TUN_WRITER_RETRY_MS;
+        ret = poll(&pfd, 1, timeout);
+        if (ret < 0 && errno != EINTR)
+            return -errno;
+        if (ret > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            return -EIO;
     }
-    return 0;
 }
 
-/* Submit the current batch as one linked chain.
- *
- * On return *submitted holds how many entries the kernel accepted; entries at
- * or above it were never handed over.  A negative return value means the
- * submission failed as a whole. */
+/* Prepare a linked chain once, then retain it across partial submissions.
+ * Published but unconsumed SQEs must never be replaced by another batch. */
 static int ring_submit_batch(tun_writer_t *w, unsigned n)
 {
     int ret;
 
-    w->submitted = 0;
-    if (io_uring_sq_space_left(&w->ring) < n)
-        return -EBUSY;
+    if (!w->ring_prepared) {
+        if (io_uring_sq_space_left(&w->ring) < n)
+            return -EBUSY;
 
-    for (unsigned i = 0; i < n; i++) {
-        struct io_uring_sqe *sqe = io_uring_get_sqe(&w->ring);
+        for (unsigned i = 0; i < n; i++) {
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&w->ring);
 
-        io_uring_prep_write(sqe, w->fd, w->batch[i].data,
-                            (unsigned int)w->batch[i].len, 0);
-        if (i + 1 < n)
-            sqe->flags |= IOSQE_IO_LINK;
-        io_uring_sqe_set_data(sqe, &w->batch[i]);
+            io_uring_prep_write(sqe, w->fd, w->batch[i].data,
+                                (unsigned int)w->batch[i].len, 0);
+            if (i + 1 < n)
+                sqe->flags |= IOSQE_IO_LINK;
+            io_uring_sqe_set_data(sqe, &w->batch[i]);
+        }
+        w->ring_prepared = 1;
     }
 
     w->stats.syscalls++;
-    do {
-        ret = io_uring_submit(&w->ring);
-    } while (ret == -EINTR);
-
+    ret = io_uring_submit(&w->ring);
     if (ret < 0)
         return ret;
-
-    w->submitted = (unsigned)ret;
-    return ret == (int)n ? 0 : -EIO;
+    if ((unsigned)ret > n - w->submitted) {
+        w->state = TUN_WR_SUSPENDED;
+        return -EIO;
+    }
+    w->submitted += (unsigned)ret;
+    return w->submitted == n ? 0 : -EAGAIN;
 }
 
-/* Hand the completed batch to the caller, in order.  The batch is released
- * before the first callback runs, so a done callback may enqueue again (which
- * can submit a new batch) without corrupting the wave being delivered.
- *
- * Requires every submitted entry to have a completion; when one is missing the
- * batch is drained first, and if that fails the writer is suspended because the
- * kernel may still reference those buffers (see tun_writer_destroy()). */
-static int ring_finish_batch(tun_writer_t *w, int reason)
+/* Complete a known batch in order.  The caller has already reaped every
+ * submitted request; the hot path never waits for kernel completion here. */
+static void ring_finish_batch(tun_writer_t *w)
 {
-    int fatal = 0;
-
-    if (w->reaped < w->submitted) {
-        int ret = ring_drain(w);
-        if (ret < 0) {
-            w->suspended = 1;
-            return ret;
-        }
-    }
-
     unsigned n = w->batch_count;
     unsigned submitted = w->submitted;
+    int fatal = 0;
 
-    /* Detach the batch first: callbacks may enqueue packets again.  Defer
-     * flushes until the wave is done so a nested batch_take cannot overwrite
-     * the batch array being walked. */
     batch_reset(w);
     w->delivering = 1;
 
@@ -427,97 +520,80 @@ static int ring_finish_batch(tun_writer_t *w, int reason)
         int result;
 
         if (i >= submitted) {
-            /* The kernel never got this one. */
             result = write_now(w, req);
         } else if (req->result >= 0) {
             result = normalize(req->result, req->len);
         } else if (is_transient(req->result)) {
-            /* Device queue full: a write() now would fail the same way.
-             * Keep this packet and the rest for a later round. */
-            requeue(w, &w->batch[i], n - i);
+            wait_for_write(w, req->result);
+            requeue(w, req, n - i);
             break;
         } else {
-            /* -ECANCELED: the tail of a link broken by an earlier failure.
-             * Everything else is a real error.  All are retried once, in
-             * order. */
+            /* A broken link cancels its tail.  Retry that tail in order. */
             if (is_fatal_op(req->result))
                 fatal = req->result;
             result = write_now(w, req);
         }
 
         if (is_transient(result)) {
-            /* Still full: keep this packet and the rest for a later round. */
-            requeue(w, &w->batch[i], n - i);
+            wait_for_write(w, result);
+            requeue(w, req, n - i);
             break;
         }
+        if (result >= 0)
+            write_progress(w);
         deliver(w, req, result);
     }
 
     w->delivering = 0;
-
-    if (reason && is_fatal_op(reason))
-        fatal = fatal ? fatal : reason;
-
     if (fatal)
         degrade(w, fatal);
-    return 0;
 }
 
-/* Drain the queue through io_uring while completions arrive without waiting.
- * A batch still in flight when this returns is completed by the ring poll. */
-static void ring_flush(tun_writer_t *w)
+static void ring_teardown(tun_writer_t *w);
+
+/* One bounded backend step: prepare/submit, reap, or finish one batch. */
+static void ring_step(tun_writer_t *w)
 {
-    if (w->suspended)
-        return;
-
-    ring_reap(w);
-
-    if (w->batch_count) {
-        if (w->reaped < w->submitted)
-            return; /* in flight */
-        if (ring_finish_batch(w, 0) < 0)
-            return;
-        if (w->degraded) {
-            write_backend_emit(w);
-            return;
-        }
-    }
-
-    while (w->count && !w->blocked) {
+    if (!w->batch_count) {
         unsigned n = w->count < w->batch_max ? w->count : w->batch_max;
-        int ret;
 
-        /* A lone packet gains nothing from io_uring (one enter either way)
-         * but pays SQE preparation and reap.  Write it directly. */
         if (n == 1) {
-            write_backend_emit(w);
+            write_backend_emit_one(w);
             return;
         }
-
         batch_take(w, n);
         note_batch(w, n);
+    }
 
-        ret = ring_submit_batch(w, n);
+    if (w->submitted < w->batch_count) {
+        int ret = ring_submit_batch(w, w->batch_count);
+
         if (ret < 0) {
-            /* Not submitted: the packets stay in the batch, so they can be
-             * requeued (transient) or written directly (fatal). */
-            if (ring_finish_batch(w, ret) < 0)
+            if (w->state == TUN_WR_SUSPENDED)
                 return;
-            if (w->degraded)
-                write_backend_emit(w);
-            return;
-        }
-
-        ring_reap(w);
-        if (w->reaped < w->submitted)
-            return; /* completion comes through the ring poll */
-        if (ring_finish_batch(w, 0) < 0)
-            return;
-        if (w->degraded) {
-            write_backend_emit(w);
+            if (is_transient(ret)) {
+                /* SQ pressure is not TUN writability.  Keep all prepared
+                 * entries and retry their submission after backoff. */
+                w->state = TUN_WR_WAIT_RESOURCE;
+            } else if (!w->submitted) {
+                /* No kernel owner: discard published SQEs before fallback. */
+                degrade(w, ret);
+                ring_teardown(w);
+                w->ring_prepared = 0;
+            } else {
+                /* Never return buffers whose completion is still unknown. */
+                w->state = TUN_WR_SUSPENDED;
+            }
             return;
         }
     }
+
+    ring_reap(w);
+    if (w->reaped < w->submitted) {
+        w->state = TUN_WR_WAIT_CQ;
+        return;
+    }
+    ring_finish_batch(w);
 }
 
 static void ring_poll_cb(uv_poll_t *handle, int status, int events)
@@ -525,22 +601,23 @@ static void ring_poll_cb(uv_poll_t *handle, int status, int events)
     tun_writer_t *w = handle->data;
     (void)events;
 
-    if (w->stopping)
+    if (w->state == TUN_WR_STOPPING)
         return;
 
+    ring_reap(w);
     if (status < 0) {
-        /* The ring fd itself failed.  Salvage what the kernel reports, then
-         * continue with write() so packets are not stranded. */
-        ring_reap(w);
-        if (w->reaped < w->submitted && ring_drain(w) < 0) {
-            w->suspended = 1;
-            return;
+        if (w->reaped < w->submitted) {
+            w->state = TUN_WR_SUSPENDED;
+        } else {
+            degrade(w, status);
+            ring_teardown(w);
+            w->ring_prepared = 0;
+            w->state = TUN_WR_RUNNABLE;
         }
-        ring_finish_batch(w, status);
-        write_backend_emit(w);
-        return;
+    } else if (w->state == TUN_WR_WAIT_CQ && w->reaped == w->submitted) {
+        w->state = TUN_WR_RUNNABLE;
     }
-    ring_flush(w);
+    update_schedule(w);
 }
 
 static int ring_setup(tun_writer_t *w, unsigned entries)
@@ -567,13 +644,12 @@ static int ring_setup(tun_writer_t *w, unsigned entries)
     if (ret < 0)
         return ret;
     w->ring_poll.data = w;
+    w->ring_poll_init = 1;
+    w->handles++;
 
     ret = uv_poll_start(&w->ring_poll, UV_READABLE, ring_poll_cb);
-    if (ret < 0) {
-        w->closing++;
-        uv_close((uv_handle_t *)&w->ring_poll, handle_closed);
+    if (ret < 0)
         return ret;
-    }
     w->ring_active = 1;
     return 0;
 }
@@ -582,9 +658,11 @@ static void ring_teardown(tun_writer_t *w)
 {
     if (w->ring_active) {
         uv_poll_stop(&w->ring_poll);
-        w->closing++;
-        uv_close((uv_handle_t *)&w->ring_poll, handle_closed);
         w->ring_active = 0;
+    }
+    if (w->ring_poll_init) {
+        uv_close((uv_handle_t *)&w->ring_poll, handle_closed);
+        w->ring_poll_init = 0;
     }
     if (w->ring_init) {
         io_uring_queue_exit(&w->ring);
@@ -598,36 +676,60 @@ static void ring_teardown(tun_writer_t *w)
 /* Flush dispatch                                                            */
 /* ------------------------------------------------------------------------- */
 
-static void flush_pending(tun_writer_t *w)
+/* Both backends enter here.  Completion callbacks may enqueue and request a
+ * flush, but cannot nest this pump or extend its per-call batch budget. */
+static void pump(tun_writer_t *w)
 {
-    /* While delivering completions, a done callback may enqueue again.  The
-     * batch array is still being walked, so defer the flush until the wave
-     * is done; the next loop iteration (or the caller's flush) picks it up. */
-    if (w->stopping || w->suspended || w->delivering || !w->count)
+    if (w->pumping || w->delivering)
         return;
 
-    /* A blocked flag only limits one flush round: the next loop iteration
-     * retries the packets that hit a full device. */
-    w->blocked = 0;
-
-    if (w->backend == TUN_WRITER_BACKEND_WRITE || w->degraded) {
-        write_backend_emit(w);
-        return;
-    }
-
+    w->pumping = 1;
 #ifdef WGX_HAVE_LIBURING
-    ring_flush(w);
+    /* An explicit flush may precede the queued ring poll callback.  Reap
+     * ready CQEs without waiting before deciding that the batch must wait. */
+    if (w->state == TUN_WR_WAIT_CQ) {
+        ring_reap(w);
+        if (w->reaped == w->submitted)
+            w->state = TUN_WR_RUNNABLE;
+    }
 #endif
+    for (unsigned step = 0; step < TUN_WRITER_PUMP_BATCHES &&
+         w->state == TUN_WR_RUNNABLE; step++) {
+        if (!w->count && !w->batch_count)
+            break;
+#ifdef WGX_HAVE_LIBURING
+        if (w->backend == TUN_WRITER_BACKEND_IO_URING) {
+            ring_step(w);
+        } else if (w->batch_count) {
+            /* A failed submission was discarded before degrading. */
+            ring_finish_batch(w);
+        } else
+#endif
+        {
+            write_backend_emit_one(w);
+        }
+    }
+    w->pumping = 0;
+    update_schedule(w);
+}
+
+static void retry_cb(uv_timer_t *handle)
+{
+    tun_writer_t *w = handle->data;
+
+    if (w->state != TUN_WR_WAIT_RESOURCE)
+        return;
+    if (w->retry_ms < TUN_WRITER_RETRY_MAX_MS)
+        w->retry_ms *= 2;
+    w->state = TUN_WR_RUNNABLE;
+    update_schedule(w);
 }
 
 static void check_cb(uv_check_t *handle)
 {
     tun_writer_t *w = handle->data;
 
-    /* End of the loop iteration: whatever was decrypted during this iteration
-     * is now queued, which is exactly the batch worth submitting. */
-    if (!w->stopping && !w->suspended && w->count)
-        flush_pending(w);
+    pump(w);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -674,6 +776,8 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
     w->ctx = cfg->ctx;
     w->done = cfg->done;
     w->notice = cfg->notice;
+    w->watch_writable = cfg->watch_writable;
+    w->retry_ms = TUN_WRITER_RETRY_MS;
     w->queue_len = queue_len;
     w->queue_mask = queue_len - 1u;
     w->batch_max = batch_max;
@@ -689,6 +793,19 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
         return ret;
     }
     w->check.data = w;
+    w->handles++;
+
+    ret = uv_idle_init(cfg->loop, &w->idle);
+    if (ret < 0)
+        goto fail_check;
+    w->idle.data = w;
+    w->handles++;
+
+    ret = uv_timer_init(cfg->loop, &w->retry);
+    if (ret < 0)
+        goto fail_idle;
+    w->retry.data = w;
+    w->handles++;
 
 #ifdef WGX_HAVE_LIBURING
     if (cfg->use_io_uring) {
@@ -708,18 +825,14 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
     (void)cfg->ring_entries;
 #endif
 
-    ret = uv_check_start(&w->check, check_cb);
-    if (ret < 0) {
-        w->closing = 1;
-        uv_close((uv_handle_t *)&w->check, handle_closed);
-#ifdef WGX_HAVE_LIBURING
-        ring_teardown(w);
-#endif
-        return ret;
-    }
-
     *out = w;
     return 0;
+
+fail_idle:
+    uv_close((uv_handle_t *)&w->idle, handle_closed);
+fail_check:
+    uv_close((uv_handle_t *)&w->check, handle_closed);
+    return ret;
 }
 
 tun_writer_backend_t tun_writer_backend(const tun_writer_t *writer)
@@ -736,17 +849,15 @@ int tun_writer_enqueue(tun_writer_t *w, const uint8_t *data, size_t len,
         return -EINVAL;
     if (len > TUN_WRITER_MAX_PACKET)
         return -EMSGSIZE;
-    if (w->stopping)
+    if (w->state == TUN_WR_STOPPING)
         return -ESHUTDOWN;
-    if (w->suspended)
+    if (w->state == TUN_WR_SUSPENDED)
         return -EIO;
 
-    if (w->count == w->queue_len) {
-        /* Try to make room first; this also bounds queueing latency. */
-        flush_pending(w);
-        if (w->count == w->queue_len)
-            return -ENOBUFS;
-    }
+    /* Reserve space for in-flight and not-yet-delivered packets too, so
+     * requeueing older packets never has to evict them for newer arrivals. */
+    if (w->stats.packets - w->stats.completed >= w->queue_len)
+        return -ENOBUFS;
 
     req = queue_at(w, w->count);
     req->data = data;
@@ -757,8 +868,10 @@ int tun_writer_enqueue(tun_writer_t *w, const uint8_t *data, size_t len,
     w->count++;
     w->stats.packets++;
 
-    if (w->count >= w->batch_max)
-        flush_pending(w);
+    if (w->state == TUN_WR_IDLE)
+        w->state = TUN_WR_RUNNABLE;
+    if (!w->pumping && !w->delivering)
+        update_schedule(w);
 
     return 0;
 }
@@ -767,10 +880,19 @@ int tun_writer_flush(tun_writer_t *w)
 {
     if (!w)
         return -EINVAL;
-    if (w->stopping)
+    if (w->state == TUN_WR_STOPPING)
         return -ESHUTDOWN;
-    flush_pending(w);
-    return w->suspended ? -EIO : 0;
+    pump(w);
+    return w->state == TUN_WR_SUSPENDED ? -EIO : 0;
+}
+
+void tun_writer_on_writable(tun_writer_t *w, int status)
+{
+    if (!w || w->state != TUN_WR_WAIT_WRITABLE)
+        return;
+    w->writable_retry = status >= 0;
+    w->state = status < 0 ? TUN_WR_WAIT_RESOURCE : TUN_WR_RUNNABLE;
+    update_schedule(w);
 }
 
 unsigned tun_writer_pending(const tun_writer_t *writer)
@@ -795,43 +917,48 @@ int tun_writer_destroy(tun_writer_t *w)
 {
     if (!w)
         return 0;
+    if (w->pumping || w->delivering)
+        return -EBUSY;
+    if (w->state == TUN_WR_STOPPING)
+        return -ESHUTDOWN;
 
-    w->stopping = 1;
-    check_stop(w);
+    w->pumping = 1;
+    w->state = TUN_WR_STOPPING;
+    update_schedule(w);
 
 #ifdef WGX_HAVE_LIBURING
-    if (w->batch_count && !w->suspended) {
-        int ret = ring_finish_batch(w, 0);
+    if (w->batch_count && w->ring_init) {
+        int ret = ring_drain(w);
 
         if (ret < 0) {
-            /* The kernel may still reference the buffers of the in-flight
-             * batch.  Keep the writer alive and let the caller exit the
-             * process instead of handing those buffers back to its pool. */
+            /* Outstanding requests still own their buffers.  Leave all
+             * storage alive, stop notifications, and let the caller exit. */
             if (w->ring_active) {
                 uv_poll_stop(&w->ring_poll);
                 w->ring_active = 0;
             }
+            w->state = TUN_WR_STOPPING;
+            w->pumping = 0;
             return ret;
         }
     }
+    /* No more submissions: discard any unused SQEs before callbacks can
+     * release buffers and before synchronous fallback writes are attempted. */
     ring_teardown(w);
+    if (w->batch_count)
+        ring_finish_batch(w);
 #endif
 
-    /* Drain what is still queued through write(2) so shutdown does not drop
-     * packets that were never submitted.  If the device is full, the emit
-     * makes no progress and the remainder is cancelled below. */
-    if (!w->suspended) {
-        while (w->count) {
-            unsigned before = w->count;
+    /* New enqueues are refused, so this shutdown drain has finite work.
+     * Stop as soon as the device makes no progress, then cancel the tail. */
+    while (w->count) {
+        unsigned before = w->count;
 
-            write_backend_emit(w);
-            if (w->count == before)
-                break;
-        }
+        write_backend_emit_one(w);
+        if (w->count == before)
+            break;
     }
 
-    /* Packets that could not be written are cancelled: the device is going
-     * away, so writing them would be pointless work. */
     while (w->count) {
         tun_wr_req_t req = *queue_at(w, 0);
 
@@ -843,7 +970,8 @@ int tun_writer_destroy(tun_writer_t *w)
     w->backend = TUN_WRITER_BACKEND_WRITE;
     w->queue = NULL;
     w->batch = NULL;
-    w->closing++;
+    uv_close((uv_handle_t *)&w->retry, handle_closed);
+    uv_close((uv_handle_t *)&w->idle, handle_closed);
     uv_close((uv_handle_t *)&w->check, handle_closed);
     return 0;
 }
