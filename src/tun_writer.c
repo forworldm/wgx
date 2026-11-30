@@ -233,13 +233,14 @@ static void update_schedule(tun_writer_t *w)
             uv_idle_start(&w->idle, idle_cb);
     } else {
         check_stop(w);
-        uv_idle_stop(&w->idle);
+        if (uv_is_active((const uv_handle_t *)&w->idle))
+            uv_idle_stop(&w->idle);
     }
 
     if (w->state == TUN_WR_WAIT_RESOURCE) {
         if (!uv_is_active((const uv_handle_t *)&w->retry))
             uv_timer_start(&w->retry, retry_cb, w->retry_ms, 0);
-    } else {
+    } else if (uv_is_active((const uv_handle_t *)&w->retry)) {
         uv_timer_stop(&w->retry);
     }
 }
@@ -379,6 +380,8 @@ static void write_backend_emit_one(tun_writer_t *w)
 
 #ifdef WGX_HAVE_LIBURING
 
+static void ring_teardown(tun_writer_t *w);
+
 /* Abandon io_uring and report why, at most once per writer. */
 static void degrade(tun_writer_t *w, int reason)
 {
@@ -386,11 +389,9 @@ static void degrade(tun_writer_t *w, int reason)
         return;
     w->degraded = 1;
     w->backend = TUN_WRITER_BACKEND_WRITE;
-    if (w->ring_active) {
-        uv_poll_stop(&w->ring_poll);
-        w->ring_active = 0;
-    }
-    if (w->notice && !w->notice_sent) {
+    w->ring_prepared = 0;
+    ring_teardown(w);
+    if (w->notice && !w->notice_sent && w->state != TUN_WR_STOPPING) {
         int delivering = w->delivering;
 
         w->notice_sent = 1;
@@ -437,8 +438,7 @@ static int ring_drain(tun_writer_t *w)
         int ret, timeout;
 
         ring_reap(w);
-        if ((!w->ring_prepared || w->submitted == w->batch_count) &&
-            w->reaped == w->submitted)
+        if (w->reaped == w->submitted)
             return 0;
 
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -453,7 +453,7 @@ static int ring_drain(tun_writer_t *w)
             if (ret < 0 && !is_transient(ret))
                 return ret;
             ring_reap(w);
-            if (w->submitted == w->batch_count && w->reaped == w->submitted)
+            if (w->reaped == w->submitted)
                 return 0;
         }
 
@@ -497,6 +497,7 @@ static int ring_submit_batch(tun_writer_t *w, unsigned n)
     if (ret < 0)
         return ret;
     if ((unsigned)ret > n - w->submitted) {
+        w->submitted = n;
         w->state = TUN_WR_SUSPENDED;
         return -EIO;
     }
@@ -526,6 +527,7 @@ static void ring_finish_batch(tun_writer_t *w)
         } else if (is_transient(req->result)) {
             wait_for_write(w, req->result);
             requeue(w, req, n - i);
+            n = i;
             break;
         } else {
             /* A broken link cancels its tail.  Retry that tail in order. */
@@ -534,22 +536,24 @@ static void ring_finish_batch(tun_writer_t *w)
             result = write_now(w, req);
         }
 
+        req->result = result;
         if (is_transient(result)) {
             wait_for_write(w, result);
             requeue(w, req, n - i);
+            n = i;
             break;
         }
         if (result >= 0)
             write_progress(w);
-        deliver(w, req, result);
     }
+
+    for (unsigned i = 0; i < n; i++)
+        deliver(w, &w->batch[i], w->batch[i].result);
 
     w->delivering = 0;
     if (fatal)
         degrade(w, fatal);
 }
-
-static void ring_teardown(tun_writer_t *w);
 
 /* One bounded backend step: prepare/submit, reap, or finish one batch. */
 static void ring_step(tun_writer_t *w)
@@ -578,8 +582,6 @@ static void ring_step(tun_writer_t *w)
             } else if (!w->submitted) {
                 /* No kernel owner: discard published SQEs before fallback. */
                 degrade(w, ret);
-                ring_teardown(w);
-                w->ring_prepared = 0;
             } else {
                 /* Never return buffers whose completion is still unknown. */
                 w->state = TUN_WR_SUSPENDED;
@@ -610,8 +612,6 @@ static void ring_poll_cb(uv_poll_t *handle, int status, int events)
             w->state = TUN_WR_SUSPENDED;
         } else {
             degrade(w, status);
-            ring_teardown(w);
-            w->ring_prepared = 0;
             w->state = TUN_WR_RUNNABLE;
         }
     } else if (w->state == TUN_WR_WAIT_CQ && w->reaped == w->submitted) {
@@ -868,10 +868,11 @@ int tun_writer_enqueue(tun_writer_t *w, const uint8_t *data, size_t len,
     w->count++;
     w->stats.packets++;
 
-    if (w->state == TUN_WR_IDLE)
+    if (w->state == TUN_WR_IDLE) {
         w->state = TUN_WR_RUNNABLE;
-    if (!w->pumping && !w->delivering)
-        update_schedule(w);
+        if (!w->pumping && !w->delivering)
+            update_schedule(w);
+    }
 
     return 0;
 }
@@ -888,7 +889,7 @@ int tun_writer_flush(tun_writer_t *w)
 
 void tun_writer_on_writable(tun_writer_t *w, int status)
 {
-    if (!w || w->state != TUN_WR_WAIT_WRITABLE)
+    if (!w || w->pumping || w->delivering || w->state != TUN_WR_WAIT_WRITABLE)
         return;
     w->writable_retry = status >= 0;
     w->state = status < 0 ? TUN_WR_WAIT_RESOURCE : TUN_WR_RUNNABLE;

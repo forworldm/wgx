@@ -93,8 +93,8 @@ asan:
 	$(MAKE) clean
 	$(MAKE) \
 		CFLAGS='-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -O1 -g -fsanitize=address -fno-omit-frame-pointer -D_GNU_SOURCE -I$(SRCDIR)' \
-		LDFLAGS='-fsanitize=address -luv -lpthread -lsodium -ldl -lrt -lm' \
-		all
+		LDFLAGS='-fsanitize=address -lcares -luv -lpthread -lsodium -ldl -lrt -lm' \
+		all test
 
 install: $(TARGET)
 	install -m 0755 $(TARGET) /usr/bin/

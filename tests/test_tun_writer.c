@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -538,6 +539,9 @@ static void test_argument_validation(void)
     /* invalid queue geometry */
     cfg.queue_len = 100000;
     CHECK_EQ(tun_writer_create(&w, &cfg), -EINVAL);
+    cfg.queue_len = 8;
+    cfg.batch_max = 100000;
+    CHECK_EQ(tun_writer_create(&w, &cfg), -EINVAL);
 
     /* enqueue() argument checks */
     w = fx.writer;
@@ -549,9 +553,13 @@ static void test_argument_validation(void)
     CHECK_EQ(fx.done_count, 0);
 
     /* NULL is tolerated everywhere */
+    CHECK_EQ(tun_writer_backend(NULL), TUN_WRITER_BACKEND_WRITE);
     CHECK_EQ(tun_writer_flush(NULL), -EINVAL);
     CHECK_EQ(tun_writer_pending(NULL), 0);
     CHECK_EQ(tun_writer_destroy(NULL), 0);
+    tun_writer_stats_t zero_st = { .packets = 99 };
+    tun_writer_get_stats(NULL, &zero_st);
+    CHECK_EQ(zero_st.packets, 0);
     tun_writer_get_stats(NULL, NULL);
     tun_writer_on_writable(NULL, 0);
     tun_writer_on_writable(NULL, -EIO);
@@ -751,38 +759,82 @@ static void test_destroy_drains_queue(void)
     }
 }
 
+typedef struct {
+    fx_t    *fx;
+    unsigned fillers;
+} async_release_arg_t;
+
+static void restore_send_buffer(fx_t *fx)
+{
+    int big = 4 * 1024 * 1024;
+
+    CHECK_EQ(setsockopt(fx->tx, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)), 0);
+}
+
+static void *async_release_thread(void *arg)
+{
+    async_release_arg_t *a = arg;
+
+    usleep(10000);
+    restore_send_buffer(a->fx);
+    release_fillers(a->fx, a->fillers);
+    return NULL;
+}
+
 /* An in-flight batch is drained during destroy, not cancelled. */
 static void test_destroy_drains_in_flight(void)
 {
     printf("test_destroy_drains_in_flight\n");
 
-    fx_t fx;
-    tun_writer_stats_t st;
+    for (unsigned mode = 0; mode < 3; mode++) {
+        fx_t fx;
+        tun_writer_stats_t st;
+        unsigned fillers = 0;
+        pthread_t th;
+        async_release_arg_t arg;
 
-    fx_init(&fx, 64, 16, 1);
-    if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
-        printf("  (skipped, no io_uring backend)\n");
+        fx_init(&fx, 64, 16, 1);
+        if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
+            printf("  (skipped, no io_uring backend)\n");
+            fx_finish(&fx);
+            return;
+        }
+        if (mode > 0)
+            fillers = fill_device(&fx);
+        for (unsigned i = 0; i < 16; i++)
+            CHECK_EQ(enqueue_packet(&fx, i), 0);
+        CHECK_EQ(fx.done_count, 0);
+        CHECK_EQ(tun_writer_flush(fx.writer), 0); /* actually submit the batch */
+        tun_writer_get_stats(fx.writer, &st);
+        CHECK_EQ(st.batches, 1);
+
+        if (mode == 1) {
+            /* Keep the batch in flight across flush, then free space right
+             * before destroy so ring_drain() reaps and finishes it. */
+            CHECK_EQ(fx.done_count, 0);
+            restore_send_buffer(&fx);
+            release_fillers(&fx, fillers);
+        } else if (mode == 2) {
+            /* Free space from a helper thread while ring_drain() is polling. */
+            CHECK_EQ(fx.done_count, 0);
+            arg.fx = &fx;
+            arg.fillers = fillers;
+            CHECK_EQ(pthread_create(&th, NULL, async_release_thread, &arg), 0);
+        }
+
+        destroy_writer(&fx);
+        if (mode == 2)
+            CHECK_EQ(pthread_join(th, NULL), 0);
+
+        CHECK_EQ(fx.done_count, 16);
+        CHECK_EQ(fx.cancelled, 0);
+        CHECK_EQ(fx.failed, 0);
+        drain_rx(&fx);
+        CHECK_EQ(fx.recv_count, 16);
+        CHECK_EQ(fx.recv_order_err, 0);
+        CHECK_EQ(fx.recv_content_err, 0);
         fx_finish(&fx);
-        return;
     }
-    for (unsigned i = 0; i < 16; i++)
-        CHECK_EQ(enqueue_packet(&fx, i), 0);
-    CHECK_EQ(fx.done_count, 0);
-    CHECK_EQ(tun_writer_flush(fx.writer), 0); /* actually submit the batch */
-    tun_writer_get_stats(fx.writer, &st);
-    CHECK_EQ(st.batches, 1);
-
-    /* CQ timing is unspecified: destroy must handle either an in-flight
-     * batch or one already completed during the explicit flush. */
-    destroy_writer(&fx);
-    CHECK_EQ(fx.done_count, 16);
-    CHECK_EQ(fx.cancelled, 0);
-    CHECK_EQ(fx.failed, 0);
-    drain_rx(&fx);
-    CHECK_EQ(fx.recv_count, 16);
-    CHECK_EQ(fx.recv_order_err, 0);
-    CHECK_EQ(fx.recv_content_err, 0);
-    fx_finish(&fx);
 }
 
 /* Enqueueing must not be able to starve: a full queue returns -ENOBUFS and
@@ -791,30 +843,32 @@ static void test_queue_saturation(void)
 {
     printf("test_queue_saturation\n");
 
-    fx_t fx;
+    for (int uring = 0; uring <= 1; uring++) {
+        fx_t fx;
 
-    fx_init(&fx, 8, 8, 0);
-    for (unsigned round = 0; round < 5; round++) {
-        unsigned base = round * 8;
-        tun_writer_stats_t st;
+        fx_init(&fx, 8, 8, uring);
+        for (unsigned round = 0; round < 5; round++) {
+            unsigned base = round * 8;
+            tun_writer_stats_t st;
 
-        for (unsigned i = 0; i < 8; i++)
-            CHECK_EQ(enqueue_packet(&fx, base + i), 0);
-        CHECK_EQ(enqueue_packet(&fx, base + 8), -ENOBUFS);
-        CHECK_EQ(fx.done_count, base); /* rejection never runs a callback */
-        CHECK_EQ(fx.enqueued, base + 8);
-        tun_writer_get_stats(fx.writer, &st);
-        CHECK_EQ(st.packets, base + 8);
-        CHECK_EQ(st.completed, base);
-        CHECK_EQ(st.packets, st.completed + tun_writer_pending(fx.writer));
-        CHECK_EQ(tun_writer_pending(fx.writer), 8);
-        wait_pending(&fx); /* the rejected ID is accepted in the next round */
+            for (unsigned i = 0; i < 8; i++)
+                CHECK_EQ(enqueue_packet(&fx, base + i), 0);
+            CHECK_EQ(enqueue_packet(&fx, base + 8), -ENOBUFS);
+            CHECK_EQ(fx.done_count, base); /* rejection never runs a callback */
+            CHECK_EQ(fx.enqueued, base + 8);
+            tun_writer_get_stats(fx.writer, &st);
+            CHECK_EQ(st.packets, base + 8);
+            CHECK_EQ(st.completed, base);
+            CHECK_EQ(st.packets, st.completed + tun_writer_pending(fx.writer));
+            CHECK_EQ(tun_writer_pending(fx.writer), 8);
+            wait_pending(&fx); /* the rejected ID is accepted in the next round */
+        }
+        CHECK_EQ(fx.done_count, 40);
+        CHECK_EQ(fx.recv_count, 40);
+        CHECK_EQ(fx.recv_order_err, 0);
+        CHECK_EQ(fx.recv_content_err, 0);
+        fx_finish(&fx);
     }
-    CHECK_EQ(fx.done_count, 40);
-    CHECK_EQ(fx.recv_count, 40);
-    CHECK_EQ(fx.recv_order_err, 0);
-    CHECK_EQ(fx.recv_content_err, 0);
-    fx_finish(&fx);
 }
 
 /* A device that refuses writes surfaces per-packet errors and keeps going. */
@@ -822,28 +876,79 @@ static void test_write_error_accounting(void)
 {
     printf("test_write_error_accounting\n");
 
+    for (int uring = 0; uring <= 1; uring++) {
+        fx_t fx;
+
+        fx_init(&fx, 16, 4, uring);
+
+        /* Force a hard write error while keeping the fd valid for cleanup. */
+        shutdown(fx.tx, SHUT_RDWR);
+
+        for (unsigned i = 0; i < 4; i++)
+            CHECK_EQ(enqueue_packet(&fx, i), 0);
+        CHECK_EQ(fx.done_count, 0);
+        CHECK_EQ(tun_writer_flush(fx.writer), 0);
+        if (uring)
+            wait_pending(&fx);
+
+        tun_writer_stats_t st;
+        tun_writer_get_stats(fx.writer, &st);
+        CHECK_EQ(st.packets, 4);
+        CHECK_EQ(st.completed, 4);
+        CHECK_EQ(st.failed, 4);
+        CHECK(fx.last_result_err < 0);
+        CHECK_EQ(tun_writer_pending(fx.writer), 0);
+
+        /* The writer still accepts packets after failures. */
+        CHECK_EQ(enqueue_packet(&fx, 10), 0);
+        fx_finish(&fx);
+    }
+}
+
+/* Runtime fatal io_uring op error degrades cleanly to write() and notifies once. */
+static void test_runtime_uring_degrade(void)
+{
+    printf("test_runtime_uring_degrade\n");
+
     fx_t fx;
 
-    fx_init(&fx, 16, 4, 0);
+    fx_init(&fx, 32, 4, 1);
+    if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
+        printf("  (skipped, no io_uring backend)\n");
+        fx_finish(&fx);
+        return;
+    }
 
-    /* Force a hard write error while keeping the fd valid for cleanup. */
-    shutdown(fx.tx, SHUT_RDWR);
+    int saved_tx = dup(fx.tx);
+    int ro_fd = open("/dev/null", O_RDONLY | O_NONBLOCK);
+    CHECK(saved_tx >= 0);
+    CHECK(ro_fd >= 0);
+    CHECK_EQ(dup2(ro_fd, fx.tx), fx.tx);
+    close(ro_fd);
 
     for (unsigned i = 0; i < 4; i++)
         CHECK_EQ(enqueue_packet(&fx, i), 0);
-    CHECK_EQ(fx.done_count, 0);
     CHECK_EQ(tun_writer_flush(fx.writer), 0);
+    wait_pending(&fx);
 
-    tun_writer_stats_t st;
-    tun_writer_get_stats(fx.writer, &st);
-    CHECK_EQ(st.packets, 4);
-    CHECK_EQ(st.completed, 4);
-    CHECK_EQ(st.failed, 4);
-    CHECK(fx.last_result_err < 0);
-    CHECK_EQ(tun_writer_pending(fx.writer), 0);
+    CHECK_EQ(fx.done_count, 4);
+    CHECK_EQ(fx.failed, 4);
+    CHECK_EQ(fx.last_result_err, -EBADF);
+    CHECK_EQ(fx.notice_count, 1);
+    CHECK_EQ(tun_writer_backend(fx.writer), TUN_WRITER_BACKEND_WRITE);
 
-    /* The writer still accepts packets after failures. */
-    CHECK_EQ(enqueue_packet(&fx, 10), 0);
+    /* Restore writable socket: subsequent batches must succeed via write(). */
+    CHECK_EQ(dup2(saved_tx, fx.tx), fx.tx);
+    close(saved_tx);
+
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_EQ(enqueue_packet(&fx, i), 0);
+    wait_pending(&fx);
+
+    CHECK_EQ(fx.done_count, 8);
+    CHECK_EQ(fx.recv_count, 4);
+    CHECK_EQ(fx.failed, 4);
+    CHECK_EQ(fx.notice_count, 1);
     fx_finish(&fx);
 }
 
@@ -1434,6 +1539,7 @@ int main(void)
     test_destroy_while_watching();
     test_destroy_drains_partial_backpressure();
     test_write_error_accounting();
+    test_runtime_uring_degrade();
     test_stress_order_and_integrity();
 
     free_payload(MAX_PACKETS);
