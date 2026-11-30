@@ -55,6 +55,7 @@ WITH_IO_URING ?= $(shell pkg-config --atleast-version=2.0 liburing 2>/dev/null &
 ifeq ($(WITH_IO_URING),1)
 CPPFLAGS += -DWGX_HAVE_LIBURING=1 $(shell pkg-config --cflags liburing)
 LDLIBS += $(shell pkg-config --libs liburing)
+TEST_LDFLAGS += -Wl,--wrap=io_uring_submit
 endif
 
 .PHONY: all clean asan test
@@ -84,7 +85,7 @@ test: $(TEST_BIN)
 
 $(TEST_BIN): $(TEST_SRCS) $(SRCDIR)/tun_writer.h
 	@mkdir -p $(OBJDIR)
-	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $@ -luv -lpthread $(LDLIBS)
+	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $@ $(TEST_LDFLAGS) -luv -lpthread $(LDLIBS)
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)

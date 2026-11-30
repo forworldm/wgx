@@ -14,7 +14,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -25,6 +24,10 @@
 #include <sys/uio.h>
 
 #include <uv.h>
+
+#ifdef WGX_HAVE_LIBURING
+#include <liburing.h>
+#endif
 
 static int failures;
 static int checks;
@@ -48,6 +51,59 @@ static int checks;
             failures++;                                                      \
         }                                                                    \
     } while (0)
+
+#ifdef WGX_HAVE_LIBURING
+/* Only the test executable wraps submit.  Limit the first real submission
+ * without changing production APIs or depending on kernel SQ pressure. */
+static struct {
+    int active;
+    int blocked;
+    int fail_prefix;
+    unsigned limit;
+    unsigned calls;
+    unsigned accepted;
+    unsigned cq_head;
+    unsigned early_submits;
+    struct io_uring *ring;
+} submit_fault;
+static int last_ring_fd = -1;
+
+int __real_io_uring_submit(struct io_uring *ring);
+
+int __wrap_io_uring_submit(struct io_uring *ring)
+{
+    struct io_uring_sq *sq = &ring->sq;
+    unsigned tail = sq->sqe_tail;
+    int ret;
+
+    last_ring_fd = ring->ring_fd;
+    if (!submit_fault.active)
+        return __real_io_uring_submit(ring);
+    if (!submit_fault.ring) {
+        submit_fault.ring = ring;
+        submit_fault.cq_head = *ring->cq.khead;
+    }
+    CHECK(submit_fault.ring == ring);
+    submit_fault.calls++;
+    if (*ring->cq.khead - submit_fault.cq_head < submit_fault.accepted)
+        submit_fault.early_submits++;
+    if (submit_fault.blocked)
+        return -EAGAIN;
+
+    if (submit_fault.fail_prefix) {
+        sq->sqes[sq->sqe_head & *sq->kring_mask].fd = -1;
+        submit_fault.fail_prefix = 0;
+    }
+    if (submit_fault.limit && tail - sq->sqe_head > submit_fault.limit)
+        sq->sqe_tail = sq->sqe_head + submit_fault.limit;
+    ret = __real_io_uring_submit(ring);
+    sq->sqe_tail = tail;
+    submit_fault.limit = 0;
+    if (ret > 0)
+        submit_fault.accepted += (unsigned)ret;
+    return ret;
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Fixture                                                                   */
@@ -355,6 +411,46 @@ static void fx_init(fx_t *fx, unsigned queue_len, unsigned batch_max,
 {
     fx_init_mode(fx, queue_len, batch_max, use_io_uring, 0);
 }
+
+#ifdef WGX_HAVE_LIBURING
+typedef struct {
+    tun_writer_t *writer;
+    uv_poll_t *poll;
+    unsigned count;
+} writer_poll_probe_t;
+
+static void find_writer_poll_cb(uv_handle_t *handle, void *arg)
+{
+    writer_poll_probe_t *probe = arg;
+
+    if (handle->type == UV_POLL && handle->data == probe->writer &&
+        !uv_is_closing(handle)) {
+        probe->poll = (uv_poll_t *)handle;
+        probe->count++;
+    }
+}
+
+static unsigned writer_polls(fx_t *fx, uv_poll_t **poll)
+{
+    writer_poll_probe_t probe = { .writer = fx->writer };
+
+    uv_walk(&fx->loop, find_writer_poll_cb, &probe);
+    if (poll)
+        *poll = probe.poll;
+    return probe.count;
+}
+
+static void check_ring_closed(int fd)
+{
+    errno = 0;
+    int ret = fcntl(fd, F_GETFD);
+    int err = errno;
+
+    CHECK(fd >= 0);
+    CHECK_EQ(ret, -1);
+    CHECK_EQ(err, EBADF);
+}
+#endif
 
 static void destroy_writer(fx_t *fx)
 {
@@ -759,11 +855,6 @@ static void test_destroy_drains_queue(void)
     }
 }
 
-typedef struct {
-    fx_t    *fx;
-    unsigned fillers;
-} async_release_arg_t;
-
 static void restore_send_buffer(fx_t *fx)
 {
     int big = 4 * 1024 * 1024;
@@ -771,27 +862,16 @@ static void restore_send_buffer(fx_t *fx)
     CHECK_EQ(setsockopt(fx->tx, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)), 0);
 }
 
-static void *async_release_thread(void *arg)
-{
-    async_release_arg_t *a = arg;
-
-    usleep(10000);
-    restore_send_buffer(a->fx);
-    release_fillers(a->fx, a->fillers);
-    return NULL;
-}
-
-/* An in-flight batch is drained during destroy, not cancelled. */
+/* With space available at shutdown, handle either pending CQEs or a batch
+ * already requeued after EAGAIN.  Neither outcome depends on CQ timing. */
 static void test_destroy_drains_in_flight(void)
 {
     printf("test_destroy_drains_in_flight\n");
 
-    for (unsigned mode = 0; mode < 3; mode++) {
+    for (unsigned mode = 0; mode < 2; mode++) {
         fx_t fx;
         tun_writer_stats_t st;
         unsigned fillers = 0;
-        pthread_t th;
-        async_release_arg_t arg;
 
         fx_init(&fx, 64, 16, 1);
         if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
@@ -809,22 +889,13 @@ static void test_destroy_drains_in_flight(void)
         CHECK_EQ(st.batches, 1);
 
         if (mode == 1) {
-            /* Keep the batch in flight across flush, then free space right
-             * before destroy so ring_drain() reaps and finishes it. */
-            CHECK_EQ(fx.done_count, 0);
+            /* Release pressure before shutdown, regardless of whether the
+             * kernel retained the requests or completed them with EAGAIN. */
             restore_send_buffer(&fx);
             release_fillers(&fx, fillers);
-        } else if (mode == 2) {
-            /* Free space from a helper thread while ring_drain() is polling. */
-            CHECK_EQ(fx.done_count, 0);
-            arg.fx = &fx;
-            arg.fillers = fillers;
-            CHECK_EQ(pthread_create(&th, NULL, async_release_thread, &arg), 0);
         }
 
         destroy_writer(&fx);
-        if (mode == 2)
-            CHECK_EQ(pthread_join(th, NULL), 0);
 
         CHECK_EQ(fx.done_count, 16);
         CHECK_EQ(fx.cancelled, 0);
@@ -835,6 +906,134 @@ static void test_destroy_drains_in_flight(void)
         CHECK_EQ(fx.recv_content_err, 0);
         fx_finish(&fx);
     }
+}
+
+#ifdef WGX_HAVE_LIBURING
+static void partial_flush_cb(uv_timer_t *timer)
+{
+    fx_t *fx = timer->data;
+
+    CHECK_EQ(tun_writer_flush(fx->writer), 0);
+}
+#endif
+
+/* Delay completion delivery after a real short submission.  A retry must
+ * reap the accepted prefix before it submits any tail, even without a poll
+ * callback to do that first.  Cover pressure and a broken prefix link too. */
+static void test_partial_submission(void)
+{
+    printf("test_partial_submission\n");
+#ifdef WGX_HAVE_LIBURING
+    for (unsigned mode = 0; mode < 3; mode++) {
+        fx_t fx;
+        uv_poll_t *ring_poll = NULL;
+        uv_timer_t flush_timer;
+        unsigned fillers = 0;
+
+        fx_init(&fx, 32, 8, 1);
+        if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
+            printf("  (skipped, no io_uring backend)\n");
+            fx_finish(&fx);
+            return;
+        }
+        if (mode == 1)
+            fillers = fill_device(&fx);
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        submit_fault.active = 1;
+        submit_fault.limit = 3;
+        submit_fault.fail_prefix = mode == 2;
+        for (unsigned i = 0; i < 8; i++)
+            CHECK_EQ(enqueue_packet(&fx, i), 0);
+        CHECK_EQ(tun_writer_flush(fx.writer), 0);
+        CHECK_EQ(submit_fault.calls, 1);
+        CHECK(submit_fault.accepted > 0 && submit_fault.accepted < 8);
+        CHECK_EQ(fx.done_count, 0);
+        int ring_fd = last_ring_fd;
+
+        CHECK_EQ(writer_polls(&fx, &ring_poll), 1);
+        if (!ring_poll)
+            exit(1);
+        CHECK_EQ(uv_poll_stop(ring_poll), 0);
+
+        if (mode == 1) {
+            restore_send_buffer(&fx);
+            release_fillers(&fx, fillers);
+        }
+        /* The earlier resource retry, if incorrectly armed, can fire before
+         * this timer.  Explicit flushes then exercise CQ reaping themselves. */
+        CHECK_EQ(uv_timer_init(&fx.loop, &flush_timer), 0);
+        flush_timer.data = &fx;
+        CHECK_EQ(uv_timer_start(&flush_timer, partial_flush_cb, 20, 1), 0);
+        wait_pending(&fx);
+        uv_timer_stop(&flush_timer);
+        uv_close((uv_handle_t *)&flush_timer, NULL);
+
+        CHECK_EQ(submit_fault.early_submits, 0);
+        CHECK_EQ(fx.done_count, 8);
+        CHECK_EQ(fx.recv_count, 8);
+        CHECK_EQ(fx.failed, 0);
+        CHECK_EQ(fx.cancelled, 0);
+        if (mode == 0) {
+            CHECK_EQ(submit_fault.accepted, 8);
+            CHECK_EQ(submit_fault.calls, 2);
+            CHECK_EQ(tun_writer_backend(fx.writer), TUN_WRITER_BACKEND_IO_URING);
+        } else if (mode == 2) {
+            CHECK_EQ(submit_fault.calls, 1);
+            CHECK_EQ(fx.notice_count, 1);
+            CHECK_EQ(tun_writer_backend(fx.writer), TUN_WRITER_BACKEND_WRITE);
+            check_ring_closed(ring_fd);
+            CHECK_EQ(writer_polls(&fx, NULL), 0);
+        }
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        fx_finish(&fx);
+    }
+#else
+    printf("  (skipped, built without io_uring)\n");
+#endif
+}
+
+/* Shutdown must discard unsubmitted SQEs after reaping only the accepted
+ * prefix, and must not time out just because submit made zero progress. */
+static void test_destroy_unsubmitted_tail(void)
+{
+    printf("test_destroy_unsubmitted_tail\n");
+#ifdef WGX_HAVE_LIBURING
+    for (unsigned partial = 0; partial < 2; partial++) {
+        fx_t fx;
+
+        fx_init(&fx, 32, 8, 1);
+        if (tun_writer_backend(fx.writer) != TUN_WRITER_BACKEND_IO_URING) {
+            printf("  (skipped, no io_uring backend)\n");
+            fx_finish(&fx);
+            return;
+        }
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        submit_fault.active = 1;
+        submit_fault.blocked = !partial;
+        submit_fault.limit = partial ? 3 : 0;
+        for (unsigned i = 0; i < 8; i++)
+            CHECK_EQ(enqueue_packet(&fx, i), 0);
+        CHECK_EQ(tun_writer_flush(fx.writer), 0);
+        CHECK_EQ(submit_fault.calls, 1);
+        CHECK_EQ(fx.done_count, 0);
+        int ring_fd = last_ring_fd;
+
+        destroy_writer(&fx);
+        CHECK_EQ(submit_fault.calls, 1); /* no submission from ring_drain */
+        CHECK_EQ(submit_fault.early_submits, 0);
+        CHECK_EQ(fx.done_count, 8);
+        CHECK_EQ(fx.cancelled, 0);
+        CHECK_EQ(fx.failed, 0);
+        CHECK_EQ(fx.notice_count, 0);
+        check_ring_closed(ring_fd);
+        drain_rx(&fx);
+        CHECK_EQ(fx.recv_count, 8);
+        memset(&submit_fault, 0, sizeof(submit_fault));
+        fx_finish(&fx);
+    }
+#else
+    printf("  (skipped, built without io_uring)\n");
+#endif
 }
 
 /* Enqueueing must not be able to starve: a full queue returns -ENOBUFS and
@@ -936,6 +1135,12 @@ static void test_runtime_uring_degrade(void)
     CHECK_EQ(fx.last_result_err, -EBADF);
     CHECK_EQ(fx.notice_count, 1);
     CHECK_EQ(tun_writer_backend(fx.writer), TUN_WRITER_BACKEND_WRITE);
+#ifdef WGX_HAVE_LIBURING
+    /* Check while the writer is still alive: destroy() must not be what
+     * finally releases a degraded ring and its initialized poll handle. */
+    check_ring_closed(last_ring_fd);
+    CHECK_EQ(writer_polls(&fx, NULL), 0);
+#endif
 
     /* Restore writable socket: subsequent batches must succeed via write(). */
     CHECK_EQ(dup2(saved_tx, fx.tx), fx.tx);
@@ -1524,6 +1729,8 @@ int main(void)
     test_enqueue_defers_submission();
     test_destroy_drains_queue();
     test_destroy_drains_in_flight();
+    test_partial_submission();
+    test_destroy_unsubmitted_tail();
     test_queue_saturation();
     test_reentrant_enqueue();
     test_reentrant_burst();

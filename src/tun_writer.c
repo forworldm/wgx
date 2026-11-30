@@ -24,8 +24,9 @@
  * Ordering
  *   An io_uring batch is submitted as one IOSQE_IO_LINK chain, so packets reach
  *   the TUN device in decryption order.  When a packet fails, the rest of the
- *   chain is cancelled; those packets are then retried with write(2) in order,
- *   so a retry never overtakes its predecessor.  A packet is delivered to the
+ *   chain is cancelled; those packets are then retried with write(2) in order.
+ *   Links do not span submissions: a partially submitted prefix must complete
+ *   successfully before its tail is submitted.  A packet is delivered to the
  *   done callback only after its completion is known, never speculatively.
  *
  * Everything runs on the owning libuv loop; no call blocks the loop except the
@@ -422,10 +423,9 @@ static unsigned ring_reap(tun_writer_t *w)
     return n;
 }
 
-static int ring_submit_batch(tun_writer_t *w, unsigned n);
-
-/* Shutdown only: complete partial submissions as well as waiting for their
- * CQEs, using one deadline for the whole in-flight batch. */
+/* Shutdown only: wait for accepted requests, using one deadline for the whole
+ * in-flight prefix.  Teardown discards unsubmitted SQEs before write() handles
+ * the tail; submitting that tail here could overtake a failed predecessor. */
 static int ring_drain(tun_writer_t *w)
 {
     struct timespec start;
@@ -448,20 +448,7 @@ static int ring_drain(tun_writer_t *w)
         if (left <= 0)
             return -ETIMEDOUT;
 
-        if (w->ring_prepared && w->submitted < w->batch_count) {
-            ret = ring_submit_batch(w, w->batch_count);
-            if (ret < 0 && !is_transient(ret))
-                return ret;
-            ring_reap(w);
-            if (w->reaped == w->submitted)
-                return 0;
-        }
-
-        /* A partially submitted link may not produce CQEs until its tail
-         * is submitted.  Wake periodically to retry the remaining SQEs. */
         timeout = left > INT_MAX ? INT_MAX : (int)left;
-        if (w->submitted < w->batch_count && timeout > (int)TUN_WRITER_RETRY_MS)
-            timeout = TUN_WRITER_RETRY_MS;
         ret = poll(&pfd, 1, timeout);
         if (ret < 0 && errno != EINTR)
             return -errno;
@@ -470,7 +457,8 @@ static int ring_drain(tun_writer_t *w)
     }
 }
 
-/* Prepare a linked chain once, then retain it across partial submissions.
+/* Prepare a linked chain once, then retain any unconsumed SQEs.  The caller
+ * waits for the accepted prefix before submitting another part of the chain.
  * Published but unconsumed SQEs must never be replaced by another batch. */
 static int ring_submit_batch(tun_writer_t *w, unsigned n)
 {
@@ -569,17 +557,37 @@ static void ring_step(tun_writer_t *w)
         note_batch(w, n);
     }
 
+    ring_reap(w);
+    if (w->reaped < w->submitted) {
+        w->state = TUN_WR_WAIT_CQ;
+        return;
+    }
+
     if (w->submitted < w->batch_count) {
+        /* IOSQE_IO_LINK ends at a submission boundary.  Resolve an errored
+         * prefix before its unsubmitted tail can reach the device.  Discard
+         * the retained SQEs first, so fallback may safely retry the batch. */
+        for (unsigned i = 0; i < w->submitted; i++) {
+            int result = normalize(w->batch[i].result, w->batch[i].len);
+
+            if (result < 0) {
+                degrade(w, result);
+                ring_finish_batch(w);
+                return;
+            }
+        }
+
         int ret = ring_submit_batch(w, w->batch_count);
 
         if (ret < 0) {
             if (w->state == TUN_WR_SUSPENDED)
                 return;
             if (is_transient(ret)) {
-                /* SQ pressure is not TUN writability.  Keep all prepared
-                 * entries and retry their submission after backoff. */
-                w->state = TUN_WR_WAIT_RESOURCE;
-            } else if (!w->submitted) {
+                /* A short submission must wait for its accepted prefix;
+                 * only zero progress retries submission after backoff. */
+                w->state = w->reaped < w->submitted ? TUN_WR_WAIT_CQ
+                                                   : TUN_WR_WAIT_RESOURCE;
+            } else if (w->reaped == w->submitted) {
                 /* No kernel owner: discard published SQEs before fallback. */
                 degrade(w, ret);
             } else {
