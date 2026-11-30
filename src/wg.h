@@ -333,6 +333,7 @@ typedef struct wg_device {
     pthread_mutex_t     udp_send_req_pool_lock;
     wg_udp_send_req_t   *udp_send_req_pool;
     wg_udp_send_req_t   *udp_send_req_nodes;
+    unsigned             udp_send_req_queued;
 
     /* UDP receive/decrypt buffer pool */
     pthread_mutex_t     rx_buffer_pool_lock;

@@ -37,6 +37,19 @@
 #define TUN_READ_BATCH_MAX  64u
 #define TUN_WRITE_BATCH_MAX 64u
 #define TUN_WRITE_QUEUE_LEN 256u
+#define WG_UDP_ASYNC_SEND_MAX WG_UDP_SEND_REQ_POOL_SIZE
+
+typedef struct {
+    wg_udp_send_req_t *req;
+    wg_peer_t         *peer;
+    struct sockaddr_storage addr;
+    size_t              len;
+} udp_send_batch_item_t;
+
+typedef struct {
+    unsigned             count;
+    udp_send_batch_item_t items[TUN_READ_BATCH_MAX];
+} udp_send_batch_t;
 
 /* ---- Logging ---- */
 void wg_log(wg_device_t *dev, int level, const char *fmt, ...) {
@@ -156,12 +169,53 @@ static void udp_send_req_release(wg_device_t *dev, wg_udp_send_req_t *req) {
     pthread_mutex_unlock(&dev->udp_send_req_pool_lock);
 }
 
+static int udp_send_queue_reserve(wg_device_t *dev) {
+    int reserved = 0;
+
+    pthread_mutex_lock(&dev->udp_send_req_pool_lock);
+    if (dev->udp_send_req_queued < WG_UDP_ASYNC_SEND_MAX) {
+        dev->udp_send_req_queued++;
+        reserved = 1;
+    }
+    pthread_mutex_unlock(&dev->udp_send_req_pool_lock);
+    return reserved ? 0 : UV_ENOBUFS;
+}
+
+static void udp_send_queue_release(wg_device_t *dev) {
+    pthread_mutex_lock(&dev->udp_send_req_pool_lock);
+    if (dev->udp_send_req_queued)
+        dev->udp_send_req_queued--;
+    pthread_mutex_unlock(&dev->udp_send_req_pool_lock);
+}
+
 static void udp_send_done(uv_udp_send_t *req, int status) {
     wg_udp_send_req_t *sreq =
         (wg_udp_send_req_t *)((char *)req - offsetof(wg_udp_send_req_t, req));
     (void)status;
     wg_device_t *dev = req->handle->data;
+    udp_send_queue_release(dev);
     udp_send_req_release(dev, sreq);
+}
+
+static int udp_send_queue_owned(wg_device_t *dev,
+                                const struct sockaddr *addr,
+                                sa_family_t family,
+                                wg_udp_send_req_t *sreq, size_t len) {
+    int ret = udp_send_queue_reserve(dev);
+    if (ret < 0) {
+        udp_send_req_release(dev, sreq);
+        return ret;
+    }
+
+    sreq->buf.base = (char *)sreq->data;
+    sreq->buf.len = len;
+    ret = uv_udp_send(&sreq->req, udp_for_family(dev, family),
+                      &sreq->buf, 1, addr, udp_send_done);
+    if (ret < 0) {
+        udp_send_queue_release(dev);
+        udp_send_req_release(dev, sreq);
+    }
+    return ret;
 }
 
 static wg_rx_buffer_t *rx_buffer_from_data(char *base) {
@@ -284,14 +338,8 @@ static int udp_send_owned(wg_device_t *dev, const struct sockaddr *addr,
                           sa_family_t family, wg_udp_send_req_t *sreq, size_t len) {
     uv_buf_t uvbuf = uv_buf_init((char *)sreq->data, (unsigned int)len);
     int ret = uv_udp_try_send(udp_for_family(dev, family), &uvbuf, 1, addr);
-    if (ret == UV_EAGAIN) {
-        sreq->buf.base = (char *)sreq->data;
-        sreq->buf.len = len;
-        ret = uv_udp_send(&sreq->req, udp_for_family(dev, family),
-                          &sreq->buf, 1, addr, udp_send_done);
-        if (ret >= 0)
-            return 0;
-    }
+    if (ret == UV_EAGAIN)
+        return udp_send_queue_owned(dev, addr, family, sreq, len);
 
     udp_send_req_release(dev, sreq);
     return ret >= 0 ? 0 : ret;
@@ -314,14 +362,105 @@ static int udp_send_copy(wg_device_t *dev, const struct sockaddr *addr,
         return UV_ENOMEM;
 
     memcpy(sreq->data, data, len);
-    sreq->buf.base = (char *)sreq->data;
-    sreq->buf.len = len;
-    ret = uv_udp_send(&sreq->req, udp_for_family(dev, family),
-                      &sreq->buf, 1, addr, udp_send_done);
-    if (ret < 0) {
-        udp_send_req_release(dev, sreq);
-    }
+    ret = udp_send_queue_owned(dev, addr, family, sreq, len);
     return ret;
+}
+
+static void udp_send_batch_add(udp_send_batch_t *batch, wg_peer_t *peer,
+                               wg_udp_send_req_t *req,
+                               const struct sockaddr_storage *addr,
+                               size_t len) {
+    udp_send_batch_item_t *item = &batch->items[batch->count++];
+
+    item->req = req;
+    item->peer = peer;
+    item->addr = *addr;
+    item->len = len;
+}
+
+static void udp_send_batch_flush_family(wg_device_t *dev,
+                                        udp_send_batch_t *batch,
+                                        sa_family_t family) {
+    udp_send_batch_item_t *entries[TUN_READ_BATCH_MAX];
+    uv_buf_t buffers[TUN_READ_BATCH_MAX];
+    uv_buf_t *bufs[TUN_READ_BATCH_MAX];
+    unsigned int nbufs[TUN_READ_BATCH_MAX];
+    struct sockaddr *addrs[TUN_READ_BATCH_MAX];
+    unsigned count = 0;
+    unsigned sent = 0;
+
+    for (unsigned i = 0; i < batch->count; i++) {
+        udp_send_batch_item_t *item = &batch->items[i];
+
+        if (!item->req || item->addr.ss_family != family)
+            continue;
+        entries[count] = item;
+        buffers[count] = uv_buf_init((char *)item->req->data,
+                                     (unsigned int)item->len);
+        bufs[count] = &buffers[count];
+        nbufs[count] = 1;
+        addrs[count] = (struct sockaddr *)&item->addr;
+        count++;
+    }
+    if (!count)
+        return;
+
+#if defined(UV_VERSION_HEX) && UV_VERSION_HEX >= 0x013200
+    while (sent < count) {
+        unsigned remaining = count - sent;
+        int ret = uv_udp_try_send2(udp_for_family(dev, family), remaining,
+                                   bufs + sent, nbufs + sent,
+                                   addrs + sent, 0);
+        if (ret < 0) {
+            if (ret != UV_EAGAIN)
+                wg_dbg(dev, "UDP batch send error: %s", uv_strerror(ret));
+            break;
+        }
+        if (ret == 0)
+            break;
+        if ((unsigned)ret > remaining)
+            ret = (int)remaining;
+        sent += (unsigned)ret;
+    }
+#endif
+
+    for (unsigned i = 0; i < count; i++) {
+        udp_send_batch_item_t *item = entries[i];
+        int ret;
+
+        if (i < sent) {
+            ret = 0;
+            udp_send_req_release(dev, item->req);
+        } else {
+            ret = udp_send_owned(dev, (const struct sockaddr *)&item->addr,
+                                 family, item->req, item->len);
+        }
+        item->req = NULL;
+        if (ret < 0) {
+            wg_dbg(dev, "UDP send error: %s", uv_strerror(ret));
+        } else {
+            atomic_fetch_add(&item->peer->tx_bytes, item->len);
+        }
+    }
+}
+
+static void udp_send_batch_flush(wg_device_t *dev, udp_send_batch_t *batch) {
+    udp_send_batch_flush_family(dev, batch, AF_INET);
+    udp_send_batch_flush_family(dev, batch, AF_INET6);
+    for (unsigned i = 0; i < batch->count; i++) {
+        udp_send_batch_item_t *item = &batch->items[i];
+        if (!item->req)
+            continue;
+
+        int ret = udp_send_owned(dev, (const struct sockaddr *)&item->addr,
+                                 item->addr.ss_family, item->req, item->len);
+        item->req = NULL;
+        if (ret < 0)
+            wg_dbg(dev, "UDP send error: %s", uv_strerror(ret));
+        else
+            atomic_fetch_add(&item->peer->tx_bytes, item->len);
+    }
+    batch->count = 0;
 }
 
 /* ---- Peer management ---- */
@@ -476,8 +615,9 @@ static void peer_stage_packet(wg_peer_t *peer, const uint8_t *pkt, size_t pktlen
 }
 
 /* ---- Packet encryption & send ---- */
-int device_send_to_peer(wg_device_t *dev, wg_peer_t *peer,
-                         const uint8_t *pkt, size_t pktlen) {
+static int device_send_to_peer_batch(wg_device_t *dev, wg_peer_t *peer,
+                                     const uint8_t *pkt, size_t pktlen,
+                                     udp_send_batch_t *batch) {
     if (pktlen > WG_DEFAULT_MTU) {
         wg_dbg(dev, "Dropping oversized outbound packet: %zu > MTU %u",
                pktlen, WG_DEFAULT_MTU);
@@ -562,13 +702,19 @@ int device_send_to_peer(wg_device_t *dev, wg_peer_t *peer,
         return -1;
     }
 
-    /* Send via UDP - choose socket based on endpoint address family */
-    int sent = udp_send_owned(dev, (const struct sockaddr *)&ep, ep.ss_family,
-                              sreq, total);
-    if (sent < 0)
-        wg_dbg(dev, "UDP send error: %s", uv_strerror(sent));
-    else
-        atomic_fetch_add(&peer->tx_bytes, total);
+    if (batch) {
+        if (batch->count == TUN_READ_BATCH_MAX)
+            udp_send_batch_flush(dev, batch);
+        udp_send_batch_add(batch, peer, sreq, &ep, total);
+    } else {
+        /* Send via UDP - choose socket based on endpoint address family. */
+        int sent = udp_send_owned(dev, (const struct sockaddr *)&ep,
+                                  ep.ss_family, sreq, total);
+        if (sent < 0)
+            wg_dbg(dev, "UDP send error: %s", uv_strerror(sent));
+        else
+            atomic_fetch_add(&peer->tx_bytes, total);
+    }
 
     /* Trigger timer: sent data → start keepalive timer */
     timers_data_sent(dev, peer);
@@ -576,6 +722,11 @@ int device_send_to_peer(wg_device_t *dev, wg_peer_t *peer,
         timers_handshake_begin(dev, peer);
 
     return 0;
+}
+
+int device_send_to_peer(wg_device_t *dev, wg_peer_t *peer,
+                        const uint8_t *pkt, size_t pktlen) {
+    return device_send_to_peer_batch(dev, peer, pkt, pktlen, NULL);
 }
 
 int device_send_keepalive(wg_device_t *dev, wg_peer_t *peer) {
@@ -1044,26 +1195,34 @@ static void on_udp_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
 }
 
 /* ---- TUN read & poll callbacks ---- */
-static void tun_read_packet(void *ctx, const uint8_t *buf, size_t pktlen) {
+static void tun_read_packets(void *ctx, const tun_reader_packet_t *packets,
+                             size_t count) {
     wg_device_t *dev = ctx;
-    /* Determine destination from IP header */
-    wg_peer_t *peer = NULL;
-    if (pktlen >= 1) {
-        uint8_t version = (buf[0] >> 4) & 0xf;
-        if (version == 4 && pktlen >= sizeof(struct iphdr)) {
-            struct iphdr *ip4 = (struct iphdr *)buf;
-            struct in_addr dst;
-            memcpy(&dst, &ip4->daddr, sizeof(dst));
-            peer = allowedips_lookup_v4(&dev->allowedips, &dst);
-        } else if (version == 6 && pktlen >= sizeof(struct ip6_hdr)) {
-            struct ip6_hdr *ip6 = (struct ip6_hdr *)buf;
-            struct in6_addr dst;
-            memcpy(&dst, &ip6->ip6_dst, sizeof(dst));
-            peer = allowedips_lookup_v6(&dev->allowedips, &dst);
+    udp_send_batch_t batch = {0};
+
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *buf = packets[i].data;
+        size_t pktlen = packets[i].len;
+        wg_peer_t *peer = NULL;
+
+        if (pktlen >= 1) {
+            uint8_t version = (buf[0] >> 4) & 0xf;
+            if (version == 4 && pktlen >= sizeof(struct iphdr)) {
+                struct iphdr *ip4 = (struct iphdr *)buf;
+                struct in_addr dst;
+                memcpy(&dst, &ip4->daddr, sizeof(dst));
+                peer = allowedips_lookup_v4(&dev->allowedips, &dst);
+            } else if (version == 6 && pktlen >= sizeof(struct ip6_hdr)) {
+                struct ip6_hdr *ip6 = (struct ip6_hdr *)buf;
+                struct in6_addr dst;
+                memcpy(&dst, &ip6->ip6_dst, sizeof(dst));
+                peer = allowedips_lookup_v6(&dev->allowedips, &dst);
+            }
         }
+        if (peer)
+            device_send_to_peer_batch(dev, peer, buf, pktlen, &batch);
     }
-    if (!peer) return;
-    device_send_to_peer(dev, peer, buf, pktlen);
+    udp_send_batch_flush(dev, &batch);
 }
 
 static void on_tun_readable(uv_poll_t *handle, int status, int events) {
@@ -1202,7 +1361,7 @@ int device_start(wg_device_t *dev) {
         tun_reader_config_t rcfg = {
             .loop = dev->loop,
             .fd = dev->tun_fd,
-            .read = tun_read_packet,
+            .read_batch = tun_read_packets,
             .notice = tun_read_notice,
             .ctx = dev,
             .batch_max = TUN_READ_BATCH_MAX,
