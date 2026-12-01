@@ -3,6 +3,7 @@
  */
 #include "tun.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -11,26 +12,94 @@
 #include <sys/socket.h>
 #include <net/if.h>
 #include <linux/if_tun.h>
+#include <linux/virtio_net.h>
 #include <arpa/inet.h>
 
-int tun_open(const char *name, char ifname[16]) {
-    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return -1;
-
+static int tun_set_iff(int fd, const char *name, unsigned short flags,
+                       char ifname[16]) {
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
-    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;  /* TUN, no packet info header */
+    ifr.ifr_flags = flags;
     if (name && name[0])
         strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
 
-    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        close(fd);
+    if (ioctl(fd, TUNSETIFF, &ifr) < 0)
         return -1;
-    }
 
     strncpy(ifname, ifr.ifr_name, 16);
     ifname[15] = '\0';
+    return 0;
+}
+
+int tun_open(const char *name, char ifname[16]) {
+    const char *gso = getenv("WGX_TUN_GSO");
+    int want_vnet = !(gso && strcmp(gso, "0") == 0);
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+
+    if (want_vnet) {
+        if (tun_set_iff(fd, name, IFF_TUN | IFF_NO_PI | IFF_VNET_HDR,
+                        ifname) == 0)
+            return fd;
+        close(fd);
+        fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return -1;
+    }
+
+    if (tun_set_iff(fd, name, IFF_TUN | IFF_NO_PI, ifname) < 0) {
+        close(fd);
+        return -1;
+    }
     return fd;
+}
+
+int tun_configure_offload(int fd, int enable_gso, size_t *vnet_hdr_sz,
+                          unsigned int *offload_flags) {
+    struct ifreq ifr;
+    int hdr_sz = 0;
+
+    if (vnet_hdr_sz) *vnet_hdr_sz = 0;
+    if (offload_flags) *offload_flags = 0;
+    if (fd < 0) return -EINVAL;
+
+    memset(&ifr, 0, sizeof(ifr));
+    if (ioctl(fd, TUNGETIFF, &ifr) < 0)
+        return errno == EBADF ? -EBADF : 0;
+    if (!(ifr.ifr_flags & IFF_VNET_HDR))
+        return 0;
+
+    if (ioctl(fd, TUNGETVNETHDRSZ, &hdr_sz) < 0)
+        return -errno;
+    if (hdr_sz < (int)sizeof(struct virtio_net_hdr))
+        return -EINVAL;
+    if (hdr_sz > 64)
+        return -EINVAL;
+
+    if (!enable_gso) {
+        if (ioctl(fd, TUNSETOFFLOAD, 0UL) < 0)
+            return -errno;
+        if (vnet_hdr_sz)
+            *vnet_hdr_sz = (size_t)hdr_sz;
+        return 0;
+    }
+
+    if (vnet_hdr_sz)
+        *vnet_hdr_sz = (size_t)hdr_sz;
+
+    static const unsigned int candidates[] = {
+        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN,
+        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6,
+        TUN_F_CSUM | TUN_F_TSO4,
+        TUN_F_CSUM,
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (ioctl(fd, TUNSETOFFLOAD, (unsigned long)candidates[i]) == 0) {
+            if (offload_flags)
+                *offload_flags = candidates[i];
+            break;
+        }
+    }
+    return 0;
 }
 
 void tun_close(int fd) {

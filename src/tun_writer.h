@@ -74,6 +74,7 @@ typedef struct tun_writer_config {
     void                *ctx;             /* passed to both callbacks */
     unsigned             queue_len;       /* 0 -> 256; max outstanding packets */
     unsigned             batch_max;       /* 0 -> 64 */
+    unsigned             max_packet;      /* 0 -> 1500; max packet bytes */
     unsigned             ring_entries;    /* 0 -> batch_max (rounded up) */
     int                  use_io_uring;    /* 0 -> force the write() backend */
     unsigned             drain_timeout_ms;/* 0 -> 5000; destroy() drain budget */

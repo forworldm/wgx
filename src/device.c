@@ -2,6 +2,7 @@
  * WireGuard device lifecycle and packet processing
  */
 #include "device.h"
+#include "ip_gso.h"
 #include "tun.h"
 #include "tun_reader.h"
 #include "tun_writer.h"
@@ -31,10 +32,12 @@
 
 #define WG_UDP_SOCKET_BUFFER_SIZE (4 * 1024 * 1024)
 
-/* Keep outbound TUN reads and UDP sends in 16-packet batches to limit
- * bursts. Inbound TUN writes use batches of 64; the write queue absorbs
- * receive bursts while a batch is in flight. */
+/* Keep outbound TUN reads in 16-packet batches (or 8 GSO slots when VNET
+ * offload is active) while allowing up to 64 UDP sends per flush so an
+ * entire 64 KiB GSO superpacket fits in one sendmmsg() call. */
 #define TUN_READ_BATCH_MAX  16u
+#define TUN_READ_GSO_BATCH_MAX 8u
+#define WG_UDP_SEND_BATCH_MAX 64u
 #define TUN_WRITE_BATCH_MAX 64u
 #define TUN_WRITE_QUEUE_LEN 256u
 #define WG_UDP_ASYNC_SEND_MAX WG_UDP_SEND_REQ_POOL_SIZE
@@ -48,7 +51,7 @@ typedef struct {
 
 typedef struct {
     unsigned             count;
-    udp_send_batch_item_t items[TUN_READ_BATCH_MAX];
+    udp_send_batch_item_t items[WG_UDP_SEND_BATCH_MAX];
 } udp_send_batch_t;
 
 /* ---- Logging ---- */
@@ -315,14 +318,22 @@ static int tun_write_watch(void *ctx, int enabled) {
  * `buf` stays with the caller.  Never bypass older queued or in-flight writes.
  * Returns 1 when ownership moved to the writer, -1 when it was dropped. */
 static int tx_to_tun(wg_device_t *dev, wg_rx_buffer_t *buf, size_t len) {
-    int ret = tun_writer_enqueue(dev->tun_writer, buf->data, len, buf);
+    const uint8_t *data = buf->data;
+    size_t write_len = len;
+
+    if (dev->tun_vnet_hdr_sz > 0) {
+        memset(buf->data, 0, dev->tun_vnet_hdr_sz);
+        write_len += dev->tun_vnet_hdr_sz;
+    }
+
+    int ret = tun_writer_enqueue(dev->tun_writer, data, write_len, buf);
 
     if (ret == -ENOBUFS) {
         /* Queue full: drain it, then retry so the packet keeps its place in
          * the packet order. */
         dev->tun_write_pressure++;
         tun_writer_flush(dev->tun_writer);
-        ret = tun_writer_enqueue(dev->tun_writer, buf->data, len, buf);
+        ret = tun_writer_enqueue(dev->tun_writer, data, write_len, buf);
     }
     if (ret == 0)
         return 1;
@@ -381,11 +392,11 @@ static void udp_send_batch_add(udp_send_batch_t *batch, wg_peer_t *peer,
 static void udp_send_batch_flush_family(wg_device_t *dev,
                                         udp_send_batch_t *batch,
                                         sa_family_t family) {
-    udp_send_batch_item_t *entries[TUN_READ_BATCH_MAX];
-    uv_buf_t buffers[TUN_READ_BATCH_MAX];
-    uv_buf_t *bufs[TUN_READ_BATCH_MAX];
-    unsigned int nbufs[TUN_READ_BATCH_MAX];
-    struct sockaddr *addrs[TUN_READ_BATCH_MAX];
+    udp_send_batch_item_t *entries[WG_UDP_SEND_BATCH_MAX];
+    uv_buf_t buffers[WG_UDP_SEND_BATCH_MAX];
+    uv_buf_t *bufs[WG_UDP_SEND_BATCH_MAX];
+    unsigned int nbufs[WG_UDP_SEND_BATCH_MAX];
+    struct sockaddr *addrs[WG_UDP_SEND_BATCH_MAX];
     unsigned count = 0;
     unsigned sent = 0;
 
@@ -615,6 +626,50 @@ static void peer_stage_packet(wg_peer_t *peer, const uint8_t *pkt, size_t pktlen
 }
 
 /* ---- Packet encryption & send ---- */
+static int device_encrypt_and_batch(wg_device_t *dev, wg_peer_t *peer,
+                                    wg_keypair_t *kp, uint64_t nonce,
+                                    const struct sockaddr_storage *ep,
+                                    wg_udp_send_req_t *sreq, size_t pktlen,
+                                    udp_send_batch_t *batch) {
+    size_t padded = device_pad_packet(pktlen);
+    size_t total  = MSG_TRANSPORT_HDR_SIZE + padded + WG_AEAD_TAG_LEN;
+    uint8_t *buf  = sreq->data;
+
+    msg_transport_hdr_t *hdr = (msg_transport_hdr_t *)buf;
+    hdr->type     = wg_make_message_type(MSG_TRANSPORT, dev->client_id);
+    hdr->receiver = wg_cpu_to_le32(kp->remote_index);
+    hdr->counter  = wg_cpu_to_le64(nonce);
+
+    uint8_t *plaintext = buf + MSG_TRANSPORT_HDR_SIZE;
+    if (padded > pktlen)
+        memset(plaintext + pktlen, 0, padded - pktlen);
+
+    uint8_t nonce_bytes[WG_NONCE_LEN] = {0};
+    uint64_t nonce_le = wg_cpu_to_le64(nonce);
+    memcpy(nonce_bytes + 4, &nonce_le, 8);
+
+    if (wg_chacha20poly1305_encrypt(plaintext, kp->send_key, nonce_bytes,
+                                    plaintext, padded,
+                                    NULL, 0) < 0) {
+        udp_send_req_release(dev, sreq);
+        return -1;
+    }
+
+    if (batch) {
+        if (batch->count == WG_UDP_SEND_BATCH_MAX)
+            udp_send_batch_flush(dev, batch);
+        udp_send_batch_add(batch, peer, sreq, ep, total);
+    } else {
+        int sent = udp_send_owned(dev, (const struct sockaddr *)ep,
+                                  ep->ss_family, sreq, total);
+        if (sent < 0)
+            wg_dbg(dev, "UDP send error: %s", uv_strerror(sent));
+        else
+            atomic_fetch_add(&peer->tx_bytes, total);
+    }
+    return 0;
+}
+
 static int device_send_to_peer_batch(wg_device_t *dev, wg_peer_t *peer,
                                      const uint8_t *pkt, size_t pktlen,
                                      udp_send_batch_t *batch) {
@@ -656,65 +711,27 @@ static int device_send_to_peer_batch(wg_device_t *dev, wg_peer_t *peer,
     if (nonce >= REKEY_AFTER_MESSAGES)
         timers_handshake_begin(dev, peer);
 
-    /* Build transport header */
-    size_t padded = device_pad_packet(pktlen);
-    size_t total  = MSG_TRANSPORT_HDR_SIZE + padded + WG_AEAD_TAG_LEN;
-    wg_udp_send_req_t *sreq = udp_send_req_acquire(dev);
-    if (!sreq) return -1;
-    uint8_t *buf = sreq->data;
-
-    msg_transport_hdr_t *hdr = (msg_transport_hdr_t *)buf;
-    hdr->type     = wg_make_message_type(MSG_TRANSPORT, dev->client_id);
-    hdr->receiver = wg_cpu_to_le32(kp->remote_index);
-    hdr->counter  = wg_cpu_to_le64(nonce);
-
-    /* Copy and pad plaintext */
-    uint8_t *plaintext = buf + MSG_TRANSPORT_HDR_SIZE;
-    if (pktlen > 0)
-        memcpy(plaintext, pkt, pktlen);
-    if (padded > pktlen)
-        memset(plaintext + pktlen, 0, padded - pktlen);
-
-    /* Encrypt in-place: nonce is little-endian 64-bit padded to 12 bytes */
-    uint8_t nonce_bytes[WG_NONCE_LEN] = {0};
-    uint64_t nonce_le = wg_cpu_to_le64(nonce);
-    memcpy(nonce_bytes + 4, &nonce_le, 8);  /* little-endian, bytes 4-11 */
-    /* Actually WireGuard nonce format: counter is placed in the last 8 bytes
-     * of the 12-byte nonce (bytes 4-11 in little endian) */
-
-    uint8_t *ciphertext = buf + MSG_TRANSPORT_HDR_SIZE;
-    if (wg_chacha20poly1305_encrypt(ciphertext, kp->send_key, nonce_bytes,
-                                     plaintext, padded,
-                                     NULL, 0) < 0) {
-        udp_send_req_release(dev, sreq);
-        return -1;
-    }
-
     /* Get peer endpoint */
     pthread_mutex_lock(&peer->endpoint_lock);
     struct sockaddr_storage ep;
     socklen_t ep_len = peer->endpoint_len;
-    memcpy(&ep, &peer->endpoint, ep_len);
+    if (ep_len > 0 && ep_len <= sizeof(ep))
+        memcpy(&ep, &peer->endpoint, ep_len);
+    else
+        ep_len = 0;
     pthread_mutex_unlock(&peer->endpoint_lock);
 
-    if (ep_len == 0) {
-        udp_send_req_release(dev, sreq);
+    if (ep_len == 0)
         return -1;
-    }
 
-    if (batch) {
-        if (batch->count == TUN_READ_BATCH_MAX)
-            udp_send_batch_flush(dev, batch);
-        udp_send_batch_add(batch, peer, sreq, &ep, total);
-    } else {
-        /* Send via UDP - choose socket based on endpoint address family. */
-        int sent = udp_send_owned(dev, (const struct sockaddr *)&ep,
-                                  ep.ss_family, sreq, total);
-        if (sent < 0)
-            wg_dbg(dev, "UDP send error: %s", uv_strerror(sent));
-        else
-            atomic_fetch_add(&peer->tx_bytes, total);
-    }
+    wg_udp_send_req_t *sreq = udp_send_req_acquire(dev);
+    if (!sreq) return -1;
+
+    if (pktlen > 0)
+        memcpy(sreq->data + MSG_TRANSPORT_HDR_SIZE, pkt, pktlen);
+
+    if (device_encrypt_and_batch(dev, peer, kp, nonce, &ep, sreq, pktlen, batch) < 0)
+        return -1;
 
     /* Trigger timer: sent data → start keepalive timer */
     timers_data_sent(dev, peer);
@@ -1043,7 +1060,7 @@ static void handle_transport(wg_device_t *dev,
     size_t ptlen = datalen - WG_AEAD_TAG_LEN;
     wg_rx_buffer_t *ptbuf = rx_buffer_acquire(dev);
     if (!ptbuf) return;
-    uint8_t *plaintext = ptbuf->data;
+    uint8_t *plaintext = ptbuf->data + dev->tun_vnet_hdr_sz;
 
     if (wg_chacha20poly1305_decrypt(plaintext, kp->recv_key, nonce_bytes,
                                      buf + MSG_TRANSPORT_HDR_SIZE, datalen,
@@ -1100,16 +1117,16 @@ static void handle_transport(wg_device_t *dev,
             if (ptlen >= 1) {
                 uint8_t version = (plaintext[0] >> 4) & 0xf;
                 if (version == 4 && ptlen >= sizeof(struct iphdr)) {
-                    struct iphdr *ip4 = (struct iphdr *)plaintext;
                     struct in_addr dst;
-                    memcpy(&dst, &ip4->saddr, sizeof(dst));
+                    memcpy(&dst, plaintext + offsetof(struct iphdr, saddr),
+                           sizeof(dst));
                     if (allowedips_lookup_v4(&peer->allowedips, &dst) == peer ||
                         allowedips_lookup_v4(&dev->allowedips, &dst) == peer)
                         allowed = 1;
                 } else if (version == 6 && ptlen >= sizeof(struct ip6_hdr)) {
-                    struct ip6_hdr *ip6 = (struct ip6_hdr *)plaintext;
                     struct in6_addr dst;
-                    memcpy(&dst, &ip6->ip6_src, sizeof(dst));
+                    memcpy(&dst, plaintext + offsetof(struct ip6_hdr, ip6_src),
+                           sizeof(dst));
                     if (allowedips_lookup_v6(&peer->allowedips, &dst) == peer ||
                         allowedips_lookup_v6(&dev->allowedips, &dst) == peer)
                         allowed = 1;
@@ -1195,32 +1212,144 @@ static void on_udp_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
 }
 
 /* ---- TUN read & poll callbacks ---- */
+
+/* Segment an outbound TCP GSO frame into MTU-sized WireGuard packets, writing
+ * each slice directly into a send request buffer on the active keypair path. */
+static void device_send_tcp_gso(wg_device_t *dev, wg_peer_t *peer,
+                                const uint8_t *ip, size_t iplen,
+                                int is_v6, uint16_t gso_size,
+                                udp_send_batch_t *batch) {
+    ip_tcp_gso_info_t info;
+
+    if (ip_tcp_gso_prepare(ip, iplen, is_v6, gso_size,
+                           WG_DEFAULT_MTU, &info) < 0)
+        return;
+
+    pthread_mutex_lock(&peer->keypairs_lock);
+    wg_keypair_t *kp = peer->current_keypair;
+    if (!kp)
+        kp = peer->next_keypair;
+    pthread_mutex_unlock(&peer->keypairs_lock);
+
+    uint64_t now_ms = uv_now(dev->loop);
+    int need_rekey = 0;
+    uint64_t base_nonce = 0;
+    int fast_path = 0;
+
+    if (kp && (now_ms - kp->created_at_ms) < REJECT_AFTER_TIME_MS) {
+        base_nonce = atomic_fetch_add(&kp->send_nonce, info.num_segs);
+        if (base_nonce < REJECT_AFTER_MESSAGES &&
+            info.num_segs <= REJECT_AFTER_MESSAGES - base_nonce) {
+            fast_path = 1;
+            if (base_nonce + info.num_segs - 1u >= REKEY_AFTER_MESSAGES)
+                need_rekey = 1;
+        }
+    }
+
+    struct sockaddr_storage ep;
+    socklen_t ep_len = 0;
+    if (fast_path) {
+        pthread_mutex_lock(&peer->endpoint_lock);
+        ep_len = peer->endpoint_len;
+        if (ep_len > 0 && ep_len <= sizeof(ep))
+            memcpy(&ep, &peer->endpoint, ep_len);
+        else
+            ep_len = 0;
+        pthread_mutex_unlock(&peer->endpoint_lock);
+        if (ep_len == 0)
+            return;
+    }
+
+    for (size_t s = 0, off = 0; s < info.num_segs; s++, off += info.mss) {
+        size_t seg_len = info.payload_total - off;
+        if (seg_len > info.mss)
+            seg_len = info.mss;
+        size_t pktlen = info.hdr_total + seg_len;
+
+        if (!fast_path) {
+            uint8_t seg_buf[WG_DEFAULT_MTU];
+            ip_tcp_gso_build_segment(seg_buf, ip, &info, off, seg_len, s);
+            device_send_to_peer_batch(dev, peer, seg_buf, pktlen, batch);
+            continue;
+        }
+
+        wg_udp_send_req_t *sreq = udp_send_req_acquire(dev);
+        if (!sreq)
+            break;
+
+        ip_tcp_gso_build_segment(sreq->data + MSG_TRANSPORT_HDR_SIZE,
+                                 ip, &info, off, seg_len, s);
+        device_encrypt_and_batch(dev, peer, kp, base_nonce + s, &ep,
+                                 sreq, pktlen, batch);
+    }
+
+    if (fast_path) {
+        timers_data_sent(dev, peer);
+        if (need_rekey)
+            timers_handshake_begin(dev, peer);
+    }
+}
+
 static void tun_read_packets(void *ctx, const tun_reader_packet_t *packets,
                              size_t count) {
     wg_device_t *dev = ctx;
     udp_send_batch_t batch = {0};
+    int has_vnet = dev->tun_vnet_hdr_sz > 0;
 
     for (size_t i = 0; i < count; i++) {
         const uint8_t *buf = packets[i].data;
         size_t pktlen = packets[i].len;
+        wg_vnet_hdr_t vhdr = {0};
         wg_peer_t *peer = NULL;
+
+        if (has_vnet) {
+            if (pktlen <= dev->tun_vnet_hdr_sz)
+                continue;
+            memcpy(&vhdr, buf, sizeof(vhdr));
+            buf += dev->tun_vnet_hdr_sz;
+            pktlen -= dev->tun_vnet_hdr_sz;
+        }
 
         if (pktlen >= 1) {
             uint8_t version = (buf[0] >> 4) & 0xf;
             if (version == 4 && pktlen >= sizeof(struct iphdr)) {
-                struct iphdr *ip4 = (struct iphdr *)buf;
                 struct in_addr dst;
-                memcpy(&dst, &ip4->daddr, sizeof(dst));
+                memcpy(&dst, buf + offsetof(struct iphdr, daddr), sizeof(dst));
                 peer = allowedips_lookup_v4(&dev->allowedips, &dst);
             } else if (version == 6 && pktlen >= sizeof(struct ip6_hdr)) {
-                struct ip6_hdr *ip6 = (struct ip6_hdr *)buf;
                 struct in6_addr dst;
-                memcpy(&dst, &ip6->ip6_dst, sizeof(dst));
+                memcpy(&dst, buf + offsetof(struct ip6_hdr, ip6_dst), sizeof(dst));
                 peer = allowedips_lookup_v6(&dev->allowedips, &dst);
             }
         }
-        if (peer)
+        if (!peer)
+            continue;
+
+        uint8_t gso_type = vhdr.gso_type & (uint8_t)~WG_VNET_GSO_ECN;
+        if (has_vnet && (gso_type == WG_VNET_GSO_TCPV4 ||
+                         gso_type == WG_VNET_GSO_TCPV6)) {
+            device_send_tcp_gso(dev, peer, buf, pktlen,
+                                gso_type == WG_VNET_GSO_TCPV6,
+                                vhdr.gso_size, &batch);
+            continue;
+        }
+        if (has_vnet && gso_type != WG_VNET_GSO_NONE)
+            continue;
+
+        if (has_vnet && (vhdr.flags & WG_VNET_HDR_F_NEEDS_CSUM)) {
+            if (pktlen > WG_DEFAULT_MTU) {
+                wg_dbg(dev, "Dropping oversized outbound packet: %zu > MTU %u",
+                       pktlen, WG_DEFAULT_MTU);
+                continue;
+            }
+            uint8_t csum_buf[WG_DEFAULT_MTU];
+            memcpy(csum_buf, buf, pktlen);
+            if (ip_finish_vnet_csum(csum_buf, pktlen, &vhdr) < 0)
+                continue;
+            device_send_to_peer_batch(dev, peer, csum_buf, pktlen, &batch);
+        } else {
             device_send_to_peer_batch(dev, peer, buf, pktlen, &batch);
+        }
     }
     udp_send_batch_flush(dev, &batch);
 }
@@ -1351,6 +1480,15 @@ int device_start(wg_device_t *dev) {
 
     /* Start TUN reader/writer (skipped in SOCKS5 mode) */
     if (!dev->socks5_mode) {
+        const char *gso_env = getenv("WGX_TUN_GSO");
+        int enable_gso = !(gso_env && strcmp(gso_env, "0") == 0);
+        if (tun_configure_offload(dev->tun_fd, enable_gso,
+                                  &dev->tun_vnet_hdr_sz,
+                                  &dev->tun_offload_flags) < 0) {
+            wg_err(dev, "Invalid TUN virtio_net_hdr configuration");
+            return -EINVAL;
+        }
+
         uv_poll_init(dev->loop, &dev->tun_poll, dev->tun_fd);
         dev->tun_poll.data = dev;
         dev->tun_poll_events = 0;
@@ -1358,13 +1496,21 @@ int device_start(wg_device_t *dev) {
         /* Use read() by default; WGX_TUN_READER=io_uring enables the
          * experimental io_uring reader for A/B measurements. */
         const char *reader_mode = getenv("WGX_TUN_READER");
+        unsigned reader_batch = dev->tun_offload_flags ? TUN_READ_GSO_BATCH_MAX
+                                                       : TUN_READ_BATCH_MAX;
+        unsigned reader_max_pkt = 0;
+        if (dev->tun_vnet_hdr_sz > 0) {
+            reader_max_pkt = (unsigned)(dev->tun_vnet_hdr_sz +
+                (dev->tun_offload_flags ? 65536u : WG_MAX_MESSAGE_SIZE));
+        }
         tun_reader_config_t rcfg = {
             .loop = dev->loop,
             .fd = dev->tun_fd,
             .read_batch = tun_read_packets,
             .notice = tun_read_notice,
             .ctx = dev,
-            .batch_max = TUN_READ_BATCH_MAX,
+            .batch_max = reader_batch,
+            .max_packet = reader_max_pkt,
             .use_io_uring = reader_mode && strcmp(reader_mode, "io_uring") == 0,
             .watch_readable = tun_read_watch,
         };
@@ -1373,14 +1519,17 @@ int device_start(wg_device_t *dev) {
             wg_err(dev, "Failed to create TUN reader: %s", strerror(-rret));
             return rret;
         }
-        wg_dbg(dev, "TUN reader ready (%s, batch=%u)",
+        wg_dbg(dev, "TUN reader ready (%s, batch=%u, vnet=%zu, offload=0x%x)",
                tun_reader_backend(dev->tun_reader) == TUN_READER_BACKEND_IO_URING
                    ? "io_uring" : "read",
-               TUN_READ_BATCH_MAX);
+               reader_batch, dev->tun_vnet_hdr_sz, dev->tun_offload_flags);
 
         /* Batching needs io_uring; WGX_TUN_WRITER=write forces the plain
          * write() path, which is useful for A/B measurements. */
         const char *writer_mode = getenv("WGX_TUN_WRITER");
+        unsigned writer_max_pkt = dev->tun_vnet_hdr_sz
+            ? (unsigned)(dev->tun_vnet_hdr_sz + WG_MAX_MESSAGE_SIZE)
+            : 0u;
         tun_writer_config_t wcfg = {
             .loop = dev->loop,
             .fd = dev->tun_fd,
@@ -1389,6 +1538,7 @@ int device_start(wg_device_t *dev) {
             .ctx = dev,
             .queue_len = TUN_WRITE_QUEUE_LEN,
             .batch_max = TUN_WRITE_BATCH_MAX,
+            .max_packet = writer_max_pkt,
             .use_io_uring = !(writer_mode && strcmp(writer_mode, "write") == 0),
             .watch_writable = tun_write_watch,
         };

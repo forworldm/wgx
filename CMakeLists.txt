@@ -24,6 +24,7 @@ add_executable(wgx
     src/tai64n.c
     src/replay.c
     src/allowedips.c
+    src/ip_gso.c
     src/noise.c
     src/tun.c
     src/tun_reader.c

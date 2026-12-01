@@ -13,6 +13,7 @@ SRCS := \
 	$(SRCDIR)/tai64n.c      \
 	$(SRCDIR)/replay.c      \
 	$(SRCDIR)/allowedips.c  \
+	$(SRCDIR)/ip_gso.c      \
 	$(SRCDIR)/noise.c       \
 	$(SRCDIR)/tun.c         \
 	$(SRCDIR)/tun_reader.c  \

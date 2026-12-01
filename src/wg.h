@@ -296,6 +296,8 @@ typedef struct wg_device {
 
     /* TUN fd */
     int                 tun_fd;
+    size_t              tun_vnet_hdr_sz;
+    unsigned int        tun_offload_flags;
     struct tun_reader  *tun_reader;
     struct tun_writer  *tun_writer;
     /* TUN write-path counters, useful when diagnosing drops. */

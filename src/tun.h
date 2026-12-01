@@ -29,3 +29,9 @@ int tun_set_mtu(const char *ifname, int mtu);
 
 /* Bring interface up */
 int tun_bring_up(const char *ifname);
+
+/* Probe IFF_VNET_HDR on `fd` and configure TUNSETOFFLOAD when `enable_gso` is
+ * non-zero.  Sets *vnet_hdr_sz (0 if IFF_VNET_HDR is absent) and
+ * *offload_flags to the active TUN_F_* mask.  Returns 0 or -errno. */
+int tun_configure_offload(int fd, int enable_gso, size_t *vnet_hdr_sz,
+                          unsigned int *offload_flags);

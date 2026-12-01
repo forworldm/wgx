@@ -49,8 +49,9 @@
 #include <liburing.h>
 #endif
 
-/* Largest packet accepted; matches WG_MAX_MESSAGE_SIZE in wg.h. */
-#define TUN_WRITER_MAX_PACKET 1500u
+/* Default packet size accepted; matches WG_MAX_MESSAGE_SIZE in wg.h. */
+#define TUN_WRITER_DEFAULT_PACKET 1500u
+#define TUN_WRITER_MAX_PACKET_CAP 65600u
 
 #define TUN_WRITER_MAX_QUEUE      4096u
 #define TUN_WRITER_DEFAULT_QUEUE   256u
@@ -98,6 +99,7 @@ struct tun_writer {
     unsigned queue_len;   /* power of two */
     unsigned queue_mask;
     unsigned batch_max;   /* power of two, <= queue_len */
+    size_t   max_packet;
 
     unsigned head;        /* queue head */
     unsigned count;       /* packets waiting in queue */
@@ -737,6 +739,7 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
 {
     tun_writer_t *w;
     unsigned batch_max, queue_len;
+    size_t max_packet;
     size_t size;
     int ret;
 
@@ -755,7 +758,9 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
 
     batch_max = cfg->batch_max ? cfg->batch_max : TUN_WRITER_DEFAULT_BATCH;
     queue_len = cfg->queue_len ? cfg->queue_len : TUN_WRITER_DEFAULT_QUEUE;
-    if (batch_max > TUN_WRITER_MAX_QUEUE || queue_len > TUN_WRITER_MAX_QUEUE)
+    max_packet = cfg->max_packet ? cfg->max_packet : TUN_WRITER_DEFAULT_PACKET;
+    if (batch_max > TUN_WRITER_MAX_QUEUE || queue_len > TUN_WRITER_MAX_QUEUE ||
+        max_packet > TUN_WRITER_MAX_PACKET_CAP)
         return -EINVAL;
 
     batch_max = round_up_pow2(batch_max);
@@ -778,6 +783,7 @@ int tun_writer_create(tun_writer_t **out, const tun_writer_config_t *cfg)
     w->queue_len = queue_len;
     w->queue_mask = queue_len - 1u;
     w->batch_max = batch_max;
+    w->max_packet = max_packet;
     w->drain_ms = cfg->drain_timeout_ms ? cfg->drain_timeout_ms
                                         : TUN_WRITER_DEFAULT_DRAIN_MS;
     w->queue = (tun_wr_req_t *)(w + 1);
@@ -844,7 +850,7 @@ int tun_writer_enqueue(tun_writer_t *w, const uint8_t *data, size_t len,
 
     if (!w || !data || !len)
         return -EINVAL;
-    if (len > TUN_WRITER_MAX_PACKET)
+    if (len > w->max_packet)
         return -EMSGSIZE;
     if (w->state == TUN_WR_STOPPING)
         return -ESHUTDOWN;

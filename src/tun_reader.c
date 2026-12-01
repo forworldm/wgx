@@ -5,7 +5,7 @@
  * Layout of a reader:
  *
  *   slots[]       batch_max receive slot descriptors
- *   bufs[]        batch_max * TUN_READER_MAX_PACKET contiguous packet buffers
+ *   bufs[]        batch_max * max_packet contiguous packet buffers
  *   free_queue[]  indices of slots owned by userspace and ready to post
  *   prep_queue[]  indices of slots prepared in SQEs, awaiting submission
  *   reap_queue[]  indices of slots whose CQEs completed, in CQE FIFO order
@@ -37,8 +37,10 @@
 #include <liburing.h>
 #endif
 
-/* Largest packet buffer per slot; matches WG_MAX_MESSAGE_SIZE in wg.h. */
-#define TUN_READER_MAX_PACKET       1500u
+/* Default packet buffer per slot; matches WG_MAX_MESSAGE_SIZE in wg.h.
+ * GSO-enabled TUN devices may configure up to 65536 + vnet_hdr_sz bytes. */
+#define TUN_READER_DEFAULT_PACKET   1500u
+#define TUN_READER_MAX_PACKET_CAP  65600u
 
 #define TUN_READER_MAX_BATCH        4096u
 #define TUN_READER_DEFAULT_BATCH      64u
@@ -116,6 +118,7 @@ struct tun_reader {
 
     unsigned batch_max;  /* power of two */
     unsigned slot_mask;
+    size_t   max_packet;
 
     unsigned free_head;
     unsigned free_count;
@@ -388,7 +391,7 @@ static void read_backend_step(tun_reader_t *r)
     int terminal_error = 0;
 
     for (unsigned i = 0; i < r->batch_max; i++) {
-        int res = read_now(r, r->slots[i].buf, TUN_READER_MAX_PACKET);
+        int res = read_now(r, r->slots[i].buf, r->max_packet);
 
         if (res > 0) {
             r->slots[i].result = res;
@@ -530,7 +533,7 @@ static int ring_submit_slots(tun_reader_t *r)
             struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
 
             io_uring_prep_read(sqe, r->fd, r->slots[idx].buf,
-                               TUN_READER_MAX_PACKET, 0);
+                               (unsigned)r->max_packet, 0);
             if (i + 1u < n)
                 sqe->flags |= IOSQE_IO_HARDLINK;
             io_uring_sqe_set_data(sqe, &r->slots[idx]);
@@ -1010,6 +1013,7 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
 {
     tun_reader_t *r;
     unsigned batch_max;
+    size_t max_packet;
     size_t slots_bytes, idx_bytes, packet_bytes, bufs_bytes, total_size;
     uint8_t *mem;
     int ret;
@@ -1028,15 +1032,17 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
         return -EINVAL;
 
     batch_max = cfg->batch_max ? cfg->batch_max : TUN_READER_DEFAULT_BATCH;
+    max_packet = cfg->max_packet ? cfg->max_packet : TUN_READER_DEFAULT_PACKET;
     if (batch_max > TUN_READER_MAX_BATCH ||
-        cfg->ring_entries > TUN_READER_MAX_BATCH)
+        cfg->ring_entries > TUN_READER_MAX_BATCH ||
+        max_packet > TUN_READER_MAX_PACKET_CAP)
         return -EINVAL;
     batch_max = round_up_pow2(batch_max);
 
     slots_bytes = (size_t)batch_max * sizeof(tun_rd_slot_t);
     idx_bytes = (size_t)batch_max * sizeof(unsigned);
     packet_bytes = (size_t)batch_max * sizeof(tun_reader_packet_t);
-    bufs_bytes = (size_t)batch_max * TUN_READER_MAX_PACKET;
+    bufs_bytes = (size_t)batch_max * max_packet;
     total_size = sizeof(tun_reader_t) + slots_bytes + 4u * idx_bytes +
                  packet_bytes + bufs_bytes;
 
@@ -1068,11 +1074,12 @@ int tun_reader_create(tun_reader_t **out, const tun_reader_config_t *cfg)
     r->retry_ms = TUN_READER_RETRY_MS;
     r->batch_max = batch_max;
     r->slot_mask = batch_max - 1u;
+    r->max_packet = max_packet;
     r->backend = TUN_READER_BACKEND_READ;
     r->state = TUN_RD_RUNNABLE;
 
     for (unsigned i = 0; i < batch_max; i++) {
-        r->slots[i].buf = r->bufs + (size_t)i * TUN_READER_MAX_PACKET;
+        r->slots[i].buf = r->bufs + (size_t)i * max_packet;
         r->slots[i].idx = i;
         free_push(r, i);
     }

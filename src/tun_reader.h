@@ -93,6 +93,7 @@ typedef struct tun_reader_config {
     tun_reader_notice_cb notice;         /* optional */
     void                *ctx;            /* passed to callbacks */
     unsigned             batch_max;      /* 0 -> 64; slot pool / read() batch */
+    unsigned             max_packet;     /* 0 -> 1500; per-slot buffer bytes */
     unsigned             ring_entries;   /* 0 -> batch_max (rounded up) */
     int                  use_io_uring;   /* 0 -> force the read() backend */
     tun_reader_watch_cb  watch_readable; /* optional, uses ctx */
