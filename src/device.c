@@ -32,12 +32,13 @@
 
 #define WG_UDP_SOCKET_BUFFER_SIZE (4 * 1024 * 1024)
 
-/* Keep outbound TUN reads in 16-packet batches (or 8 GSO slots when VNET
- * offload is active) while allowing up to 64 UDP sends per flush so an
- * entire 64 KiB GSO superpacket fits in one sendmmsg() call. */
+/* Keep outbound TUN reads and UDP sends in 16-packet batches (or 8 GSO
+ * slots when VNET offload is active) to limit bursts and retransmits.
+ * Inbound TUN writes use batches of 64; the write queue absorbs receive
+ * bursts while a batch is in flight. */
 #define TUN_READ_BATCH_MAX  16u
 #define TUN_READ_GSO_BATCH_MAX 8u
-#define WG_UDP_SEND_BATCH_MAX 64u
+#define WG_UDP_SEND_BATCH_MAX 16u
 #define TUN_WRITE_BATCH_MAX 64u
 #define TUN_WRITE_QUEUE_LEN 256u
 #define WG_UDP_ASYNC_SEND_MAX WG_UDP_SEND_REQ_POOL_SIZE
