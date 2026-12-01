@@ -9,12 +9,17 @@
  * Batching therefore uses one of two backends:
  *
  *   - read(2), one syscall per packet              (always available)
- *   - io_uring IORING_OP_READ, pre-posted slots
+ *   - io_uring IORING_OP_READ, one pre-posted HARDLINK chain
  *
- * With the io_uring backend, up to `batch_max` IORING_OP_READ requests are
- * submitted together.  Freed slots are replenished in one batch when the
- * in-flight pool reaches its low-water mark.  Packets may be delivered in
- * completion order, which is not guaranteed to match TUN dequeue order.
+ * With the io_uring backend, up to min(batch_max, 64) IORING_OP_READ requests
+ * are submitted as one sequential HARDLINK chain.  Only one read executes
+ * or waits for readability at a time; short reads do not break the chain.
+ * A partially accepted chain must complete before its tail is submitted.
+ * Successful reads retain this reader's dequeue order and are delivered as
+ * they complete, without waiting for the rest of the chain.  A new chain is
+ * posted only after all accepted reads and any prepared tail have finished.
+ * At a chain boundary, free slots may post the next chain before delivery;
+ * immediately ready packets may share the same delivery wave.
  *
  * Ownership rules
  *   - Packet buffers are owned by the reader.  The `data` pointer passed to
@@ -23,8 +28,11 @@
  *     the current delivery wave has finished.
  *
  * All calls must run on the libuv loop that owns the reader.  The reader
- * never blocks that loop and yields after a bounded number of batches per
- * loop iteration so a flooded TUN interface cannot starve other handles.
+ * never waits for normal reads and yields after a bounded number of batches
+ * per processing round.  Runtime degradation uses short synchronous cancel
+ * attempts with a bounded number of attempts per round and a soft time budget.
+ * Drain retries use a separate short interval and a five-second deadline;
+ * failure suspends processing and retains storage for a later destroy retry.
  */
 #pragma once
 
@@ -45,8 +53,8 @@ typedef struct tun_reader_packet {
 typedef void (*tun_reader_read_cb)(void *ctx, const uint8_t *data, size_t len);
 
 /* Invoked once for each non-empty delivery wave.  Packet data is valid until
- * the callback returns.  In the io_uring backend, packet order is completion
- * order and is not guaranteed to match TUN dequeue order. */
+ * the callback returns.  The io_uring backend delivers successful reads in
+ * this reader's dequeue order, without waiting for a full chain. */
 typedef void (*tun_reader_batch_read_cb)(void *ctx,
                                          const tun_reader_packet_t *packets,
                                          size_t count);
@@ -65,13 +73,13 @@ typedef int (*tun_reader_watch_cb)(void *ctx, int enabled);
 /* Backend actually in use. */
 typedef enum {
     TUN_READER_BACKEND_READ = 0,     /* one read(2) per packet */
-    TUN_READER_BACKEND_IO_URING = 1, /* pre-posted IORING_OP_READ slots */
+    TUN_READER_BACKEND_IO_URING = 1, /* one sequential HARDLINK READ chain */
 } tun_reader_backend_t;
 
 typedef struct tun_reader_stats {
     uint64_t packets;   /* packets delivered through either read callback */
     uint64_t bytes;     /* total packet bytes delivered */
-    uint64_t failed;    /* non-transient read errors observed */
+    uint64_t failed;    /* non-transient errors or unexpected EOF/cancellation */
     uint64_t batches;   /* delivery rounds with at least one packet */
     uint64_t syscalls;  /* read(2) + io_uring_enter(2) calls made */
     uint64_t max_batch; /* largest packet batch delivered in one step */
@@ -84,7 +92,7 @@ typedef struct tun_reader_config {
     tun_reader_batch_read_cb read_batch; /* optional; preferred over read */
     tun_reader_notice_cb notice;         /* optional */
     void                *ctx;            /* passed to callbacks */
-    unsigned             batch_max;      /* 0 -> 64; pre-posted slot count */
+    unsigned             batch_max;      /* 0 -> 64; slot pool / read() batch */
     unsigned             ring_entries;   /* 0 -> batch_max (rounded up) */
     int                  use_io_uring;   /* 0 -> force the read() backend */
     tun_reader_watch_cb  watch_readable; /* optional, uses ctx */
@@ -115,7 +123,8 @@ int tun_reader_flush(tun_reader_t *reader);
  * delivers packets inside the notification. */
 void tun_reader_on_readable(tun_reader_t *reader, int status);
 
-/* Number of pre-posted io_uring read requests currently owned by the kernel. */
+/* Number of accepted io_uring reads whose CQEs have not yet been reaped.
+ * Includes inactive chain members, not just the single executing read. */
 unsigned tun_reader_in_flight(const tun_reader_t *reader);
 
 /* Snapshot the counters. */
@@ -125,8 +134,9 @@ void tun_reader_get_stats(const tun_reader_t *reader, tun_reader_stats_t *out);
  *
  * Remaining io_uring requests are explicitly cancelled and reaped before
  * their buffers or reader storage are released.  This shutdown-only operation
- * may wait up to five seconds for
- * cancellation to finish; on failure it returns an error and retains storage
+ * may wait up to five seconds for cancellation to finish.  Prepared reads
+ * that were never accepted are discarded after the ring is closed.
+ * On failure it returns an error and retains storage
  * so the caller can retry or terminate safely.  Must not be called from a
  * reader callback (-EBUSY, with no side effects). */
 int tun_reader_destroy(tun_reader_t *reader);

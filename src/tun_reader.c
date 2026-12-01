@@ -10,13 +10,17 @@
  *   prep_queue[]  indices of slots prepared in SQEs, awaiting submission
  *   reap_queue[]  indices of slots whose CQEs completed, in CQE FIFO order
  *
- * Why pre-posted unlinked IORING_OP_READ
+ * Why one pre-posted HARDLINK chain of IORING_OP_READ
  *   A TUN character device delivers one packet per read(2) call.  Because IP
  *   packets have variable length (<= MTU), nearly every read returns fewer
  *   bytes than the buffer capacity; IOSQE_IO_LINK treats a short read as an
  *   unsatisfied chain link and cancels the remaining SQEs with -ECANCELED.
- *   Independent, unlinked reads can remain pending concurrently.  Their
- *   completion order is not guaranteed to match TUN dequeue order.
+ *   IOSQE_IO_HARDLINK preserves the chain across short reads while allowing
+ *   only one read to execute or poll at a time.  Independent reads would all
+ *   wake on the same packet and retry, consuming the submitter's task_work.
+ *   Links do not span submissions: an accepted prefix must finish before
+ *   its prepared tail is submitted.  Completed packets are delivered without
+ *   waiting for the rest of the chain.
  */
 #include "tun_reader.h"
 
@@ -38,10 +42,15 @@
 
 #define TUN_READER_MAX_BATCH        4096u
 #define TUN_READER_DEFAULT_BATCH      64u
+#define TUN_READER_CHAIN_MAX          64u
 #define TUN_READER_RETRY_MS            1u
 #define TUN_READER_RETRY_MAX_MS       64u
 #define TUN_READER_PUMP_BATCHES        4u
 #define TUN_READER_ERROR_RETRIES       3u
+#define TUN_READER_DRAIN_STEPS         4u
+#define TUN_READER_DRAIN_RETRY_MS      1u
+#define TUN_READER_DRAIN_BUDGET_NS 1000000u
+#define TUN_READER_DRAIN_TIMEOUT_MS 5000u
 #define TUN_READER_DESTROY_TIMEOUT_MS 5000u
 
 typedef enum {
@@ -73,6 +82,13 @@ typedef enum {
     TUN_RD_DRAIN_DEGRADE,
     TUN_RD_DRAIN_DESTROY,
 } tun_rd_drain_t;
+
+/* Negative results are errno values; only DONE permits ring teardown. */
+enum {
+    TUN_RD_DRAIN_WAIT,
+    TUN_RD_DRAIN_PROGRESSED,
+    TUN_RD_DRAIN_DONE,
+};
 #endif
 
 struct tun_reader {
@@ -129,6 +145,9 @@ struct tun_reader {
     tun_rd_drain_t  drain_mode;
     int             drain_reason;
     int             drain_backoff;
+    uint64_t        drain_deadline;
+    int             completion_error; /* last error after the latest packet */
+    unsigned        completion_retries;
 #endif
 };
 
@@ -208,8 +227,8 @@ static unsigned reap_pop(tun_reader_t *r)
     return idx;
 }
 
-/* Prepared slots have not been accepted by the kernel.  During drain their
- * slot bookkeeping can be released while accepted requests are reaped. */
+/* Release prepared slots only after ring teardown has removed all SQ
+ * references.  Draining never submits their pending READ SQEs. */
 static void discard_prepared(tun_reader_t *r)
 {
     while (r->prep_count)
@@ -282,6 +301,10 @@ static void update_schedule(tun_reader_t *r)
     int watch = r->state == TUN_RD_WAIT_READABLE ||
                 (r->state == TUN_RD_RUNNABLE && r->watching);
 
+#ifdef WGX_HAVE_LIBURING
+    if (r->drain_mode != TUN_RD_DRAIN_NONE)
+        watch = 0;
+#endif
     if (watch != r->watching) {
         int delivering = r->delivering;
         int ret;
@@ -308,8 +331,14 @@ static void update_schedule(tun_reader_t *r)
     }
 
     if (r->state == TUN_RD_WAIT_RESOURCE) {
+        unsigned retry_ms = r->retry_ms;
+
+#ifdef WGX_HAVE_LIBURING
+        if (r->drain_mode != TUN_RD_DRAIN_NONE)
+            retry_ms = TUN_READER_DRAIN_RETRY_MS;
+#endif
         if (!uv_is_active((const uv_handle_t *)&r->retry))
-            uv_timer_start(&r->retry, retry_cb, r->retry_ms, 0);
+            uv_timer_start(&r->retry, retry_cb, retry_ms, 0);
     } else if (uv_is_active((const uv_handle_t *)&r->retry)) {
         uv_timer_stop(&r->retry);
     }
@@ -407,17 +436,18 @@ static void read_backend_step(tun_reader_t *r)
 #ifdef WGX_HAVE_LIBURING
 
 static void ring_teardown(tun_reader_t *r);
-static int ring_drain_progress(tun_reader_t *r);
+static void ring_drain_async(tun_reader_t *r);
 
 static void finish_degrade(tun_reader_t *r, int reason)
 {
     ring_teardown(r);
     r->drain_mode = TUN_RD_DRAIN_NONE;
+    r->drain_deadline = 0;
     r->backend = TUN_READER_BACKEND_READ;
+    /* Do not carry submission or cancellation backoff into read(). */
+    uv_timer_stop(&r->retry);
+    r->retry_ms = TUN_READER_RETRY_MS;
     if (r->drain_backoff) {
-        /* Do not carry io_uring resource backoff into the read() fallback. */
-        uv_timer_stop(&r->retry);
-        r->retry_ms = TUN_READER_RETRY_MS;
         r->state = TUN_RD_WAIT_RESOURCE;
     } else {
         r->state = TUN_RD_RUNNABLE;
@@ -436,29 +466,17 @@ static void finish_degrade(tun_reader_t *r, int reason)
 
 static void degrade(tun_reader_t *r, int reason)
 {
-    int ret;
-
     if (r->degraded || r->drain_mode != TUN_RD_DRAIN_NONE ||
         !r->ring_init)
         return;
     r->degraded = 1;
     r->drain_mode = TUN_RD_DRAIN_DEGRADE;
     r->drain_reason = reason;
-    ret = ring_drain_progress(r);
-    if (ret > 0) {
-        finish_degrade(r, reason);
-    } else if (ret < 0) {
-        if (is_transient(ret)) {
-            r->state = TUN_RD_WAIT_RESOURCE;
-        } else {
-            r->state = TUN_RD_SUSPENDED;
-            report_reader_failure(r, ret);
-        }
-    } else {
-        r->state = (r->prep_count || !r->ring_active)
-                       ? TUN_RD_WAIT_RESOURCE : TUN_RD_WAIT_CQ;
-    }
-    update_schedule(r);
+    r->drain_deadline = uv_hrtime() +
+                        (uint64_t)TUN_READER_DRAIN_TIMEOUT_MS * 1000000u;
+    uv_timer_stop(&r->retry);
+    r->retry_ms = TUN_READER_RETRY_MS;
+    ring_drain_async(r);
 }
 
 static unsigned ring_reap(tun_reader_t *r)
@@ -485,24 +503,36 @@ static unsigned ring_reap(tun_reader_t *r)
     return n;
 }
 
-/* Prepare free slots once per submission wave. */
+/* Keep only one accepted chain active.  A short submission terminates its
+ * chain, so the pending SQ tail must wait until that prefix is reaped. */
 static int ring_submit_slots(tun_reader_t *r)
 {
     int ret;
     unsigned accepted;
 
+    if (r->drain_mode != TUN_RD_DRAIN_NONE)
+        return -ESHUTDOWN;
+    if (r->submitted || r->reap_count || r->delivering)
+        return -EBUSY;
+
     if (!r->prep_count) {
-        if (!r->free_count)
+        unsigned n = r->free_count;
+
+        if (!n)
             return 0;
-        if (io_uring_sq_space_left(&r->ring) < r->free_count)
+        if (n > TUN_READER_CHAIN_MAX)
+            n = TUN_READER_CHAIN_MAX;
+        if (io_uring_sq_space_left(&r->ring) < n)
             return -EBUSY;
 
-        while (r->free_count) {
+        for (unsigned i = 0; i < n; i++) {
             unsigned idx = free_pop(r);
             struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
 
             io_uring_prep_read(sqe, r->fd, r->slots[idx].buf,
                                TUN_READER_MAX_PACKET, 0);
+            if (i + 1u < n)
+                sqe->flags |= IOSQE_IO_HARDLINK;
             io_uring_sqe_set_data(sqe, &r->slots[idx]);
             prep_push(r, idx);
         }
@@ -515,99 +545,132 @@ static int ring_submit_slots(tun_reader_t *r)
     if ((unsigned)ret > r->prep_count)
         return -EIO;
     accepted = (unsigned)ret;
-    for (unsigned i = 0; i < (unsigned)ret; i++) {
-        unsigned idx = prep_pop(r);
-        r->slots[idx].state = TUN_RD_SLOT_SUBMITTED;
-        r->submitted++;
-    }
-    if (r->prep_count)
-        return accepted ? 1 : -EAGAIN;
-    return 0;
-}
-
-/* Deliver the packets from this completion wave.  Detached slot indices are
- * only returned to free_queue after the callback wave completes, so callbacks
- * never see a buffer that is already re-posted to the kernel. */
-static void ring_finish_reaped(tun_reader_t *r)
-{
-    unsigned count = r->reap_count;
-    unsigned valid = 0;
-    int fatal = 0;
-
-    for (unsigned i = 0; i < count; i++)
-        r->deliver_batch[i] = reap_pop(r);
-
-    r->delivering = 1;
-    for (unsigned i = 0; i < count; i++) {
-        unsigned idx = r->deliver_batch[i];
-        int res = r->slots[idx].result;
-
-        if (res > 0)
-            valid++;
-    }
-    if (valid)
-        note_batch(r, valid);
-
-    valid = 0;
-    for (unsigned i = 0; i < count; i++) {
-        unsigned idx = r->deliver_batch[i];
-        int res = r->slots[idx].result;
-
-        if (res > 0) {
-            read_progress(r);
-            r->packet_batch[valid].data = r->slots[idx].buf;
-            r->packet_batch[valid].len = (size_t)res;
-            valid++;
-        } else if (res == 0 || is_transient(res) || res == -ECANCELED) {
-            /* The slot is returned below and resubmitted by ring_step(). */
-        } else {
-            r->stats.failed++;
-            if (is_fatal_op(res) && !fatal)
-                fatal = res;
-        }
-    }
-    if (valid)
-        deliver_packets(r, valid);
-    r->delivering = 0;
-
-    for (unsigned i = 0; i < count; i++)
-        free_push(r, r->deliver_batch[i]);
-
-    if (fatal && r->drain_mode == TUN_RD_DRAIN_NONE) {
-        r->drain_backoff = !valid;
-        degrade(r, fatal);
-        return;
-    }
-}
-
-/* Submit only the prepared tail while draining.  Do not create new read
- * requests; the tail must be accepted before sync-cancel can match every
- * operation associated with this ring. */
-static int ring_submit_prepared(tun_reader_t *r, int *submit_failed)
-{
-    int ret;
-    unsigned accepted;
-
-    *submit_failed = 0;
-    if (!r->prep_count)
-        return 0;
-
-    r->stats.syscalls++;
-    ret = io_uring_submit(&r->ring);
-    if (ret < 0) {
-        *submit_failed = 1;
-        return ret;
-    }
-    if ((unsigned)ret > r->prep_count)
-        return -EIO;
-
-    accepted = (unsigned)ret;
     for (unsigned i = 0; i < accepted; i++) {
         unsigned idx = prep_pop(r);
         r->slots[idx].state = TUN_RD_SLOT_SUBMITTED;
         r->submitted++;
     }
-    return r->prep_count ? (accepted ? 1 : -EAGAIN) : 0;
+    if (accepted)
+        r->completion_error = 0;
+    return accepted ? 0 : -EAGAIN;
+}
+
+/* Keep detached slots out of free_queue until delivery finishes, so their
+ * buffers and any new requests together never exceed the slot pool.  At a chain
+ * boundary, existing free slots can arm the next chain before the expensive
+ * callback.  Reap that submission once to coalesce immediately ready packets,
+ * without waiting or repeatedly submitting through a partial-submit loop. */
+static void ring_finish_reaped(tun_reader_t *r)
+{
+    unsigned count = 0;
+    unsigned valid = 0;
+    unsigned zero_results = 0;
+    unsigned cancelled_results = 0;
+    int fatal = 0;
+    int unexpected = 0;
+    int submit_error = 0;
+    int refilled = 0;
+
+    for (;;) {
+        while (r->reap_count) {
+            unsigned idx = reap_pop(r);
+            int res = r->slots[idx].result;
+
+            r->deliver_batch[count++] = idx;
+            if (res > 0) {
+                read_progress(r);
+                r->completion_error = 0;
+                r->completion_retries = 0;
+                r->packet_batch[valid].data = r->slots[idx].buf;
+                r->packet_batch[valid].len = (size_t)res;
+                valid++;
+            } else if (is_transient(res)) {
+                r->completion_error = res;
+            } else if (res == 0 || res == -ECANCELED) {
+                /* Neither EOF nor an unsolicited cancellation means that
+                 * a TUN packet is merely waiting to arrive. */
+                if (r->drain_mode == TUN_RD_DRAIN_NONE) {
+                    if (res == 0) {
+                        zero_results++;
+                        unexpected = -EIO;
+                    } else {
+                        cancelled_results++;
+                        if (!unexpected)
+                            unexpected = res;
+                    }
+                }
+            } else {
+                r->stats.failed++;
+                if (is_fatal_op(res) && !fatal)
+                    fatal = res;
+            }
+        }
+
+        if (refilled || fatal || unexpected || r->completion_error ||
+            r->drain_mode != TUN_RD_DRAIN_NONE ||
+            r->backend != TUN_READER_BACKEND_IO_URING ||
+            r->state != TUN_RD_RUNNABLE || r->submitted ||
+            (!r->prep_count && !r->free_count))
+            break;
+
+        refilled = 1;
+        submit_error = ring_submit_slots(r);
+        if (submit_error < 0)
+            break;
+        ring_reap(r);
+    }
+
+    if (valid) {
+        if (r->drain_mode == TUN_RD_DRAIN_DEGRADE)
+            r->drain_backoff = 0;
+        note_batch(r, valid);
+        r->delivering = 1;
+        deliver_packets(r, valid);
+        r->delivering = 0;
+    }
+
+    for (unsigned i = 0; i < count; i++)
+        free_push(r, r->deliver_batch[i]);
+
+    if (r->drain_mode != TUN_RD_DRAIN_NONE)
+        return;
+    /* A preparation/resource failure can cancel its dependent tail even
+     * with HARDLINK.  Retain the actual error's retry policy in that case. */
+    if (unexpected == -ECANCELED && r->completion_error)
+        unexpected = 0;
+    r->stats.failed += zero_results;
+    if (!fatal && !r->completion_error)
+        r->stats.failed += cancelled_results;
+    if (!fatal && unexpected)
+        fatal = unexpected;
+    if (!fatal && submit_error < 0 && !is_transient(submit_error))
+        fatal = submit_error;
+    if (fatal) {
+        r->drain_backoff = !valid;
+        degrade(r, fatal);
+        return;
+    }
+    if (submit_error < 0) {
+        r->state = TUN_RD_WAIT_RESOURCE;
+        return;
+    }
+
+    /* An earlier packet must not hide errors at the end of this chain.
+     * Readiness/signal transients wait for readable/timer without degrading;
+     * repeated allocation/resource errors degrade to read(). */
+    if (!r->submitted && r->completion_error) {
+        if (r->completion_error == -EAGAIN ||
+            r->completion_error == -EWOULDBLOCK ||
+            r->completion_error == -EINTR) {
+            r->completion_retries = 0;
+            wait_for_read(r, r->completion_error);
+        } else if (++r->completion_retries >= TUN_READER_ERROR_RETRIES) {
+            r->drain_backoff = 1;
+            degrade(r, r->completion_error);
+        } else {
+            wait_for_read(r, r->completion_error);
+        }
+    }
 }
 
 #define TUN_IORING_REGISTER_SYNC_CANCEL 24u
@@ -657,69 +720,89 @@ static int ring_probe_sync_cancel(tun_reader_t *r)
     return ret == -ENOENT ? 0 : ret;
 }
 
-/* Returns 1 after every read request is complete and 0 while CQEs or
- * cancellation progress are still pending.  The short synchronous cancel
- * timeout bounds event-loop stalls; callers retry without releasing buffers. */
+/* Drain only accepted requests.  With no SQPOLL and no further READ submits,
+ * prepared SQEs cannot execute; teardown will discard them without reading
+ * more packets.  HARDLINK cancellation can advance another waiting head, so
+ * callers must keep cancelling even after the previous CQE was consumed. */
 static int ring_drain_progress(tun_reader_t *r)
 {
     int ret;
-    int submit_failed;
+    unsigned before = r->submitted;
 
     if (!r->ring_init)
-        return 1;
+        return TUN_RD_DRAIN_DONE;
 
     ring_reap(r);
     if (r->reap_count)
         ring_finish_reaped(r);
 
-    if (r->prep_count) {
-        ret = ring_submit_prepared(r, &submit_failed);
-        if (ret < 0) {
-            if (!submit_failed || is_transient(ret))
-                return ret;
-            /* A failed submit did not transfer the prepared tail to the
-             * kernel.  Drop it and continue draining accepted requests. */
-            discard_prepared(r);
-        }
-        if (r->prep_count)
-            return 0;
-    }
+    if (!r->submitted)
+        return TUN_RD_DRAIN_DONE;
 
-    if (r->submitted) {
-        ret = ring_cancel_reads(r);
-        ring_reap(r);
-        if (r->reap_count)
-            ring_finish_reaped(r);
-        if (r->submitted)
-            return ret < 0 && ret != -ETIME && ret != -ENOENT ? ret : 0;
-    }
-
-    if (r->reap_count) {
+    ret = ring_cancel_reads(r);
+    ring_reap(r);
+    if (r->reap_count)
         ring_finish_reaped(r);
-        if (r->reap_count)
-            return 0;
+    if (!r->submitted)
+        return TUN_RD_DRAIN_DONE;
+    if (ret < 0 && ret != -ETIME && ret != -ENOENT && ret != -EALREADY &&
+        !is_transient(ret))
+        return ret;
+    if (r->submitted < before)
+        return TUN_RD_DRAIN_PROGRESSED;
+    return is_transient(ret) ? ret : TUN_RD_DRAIN_WAIT;
+}
+
+static void ring_drain_failed(tun_reader_t *r, int reason)
+{
+    /* Preserve all outstanding slots for destroy() to retry.  Stop both
+     * normal scheduling and ring notifications so a failed drain cannot
+     * keep restarting or spin on CQ readiness after its deadline. */
+    r->state = TUN_RD_SUSPENDED;
+    if (r->ring_active) {
+        uv_poll_stop(&r->ring_poll);
+        r->ring_active = 0;
     }
-    return 1;
+    report_reader_failure(r, reason);
 }
 
 static void ring_drain_async(tun_reader_t *r)
 {
-    int ret = ring_drain_progress(r);
+    uint64_t deadline = uv_hrtime() + TUN_READER_DRAIN_BUDGET_NS;
 
-    if (ret > 0) {
-        if (r->drain_mode == TUN_RD_DRAIN_DEGRADE)
-            finish_degrade(r, r->drain_reason);
-        update_schedule(r);
+    if (r->state == TUN_RD_SUSPENDED || r->state == TUN_RD_STOPPING)
         return;
-    }
-    if (ret < 0 && !is_transient(ret)) {
-        r->state = TUN_RD_SUSPENDED;
-        report_reader_failure(r, ret);
-    } else if (ret < 0 || r->prep_count ||
-               !r->ring_active) {
-        r->state = TUN_RD_WAIT_RESOURCE;
-    } else {
-        r->state = TUN_RD_WAIT_CQ;
+
+    for (unsigned step = 0; step < TUN_READER_DRAIN_STEPS; step++) {
+        int ret;
+
+        if (uv_hrtime() >= r->drain_deadline) {
+            ring_drain_failed(r, -ETIMEDOUT);
+            break;
+        }
+        ret = ring_drain_progress(r);
+
+        if (ret == TUN_RD_DRAIN_DONE) {
+            if (r->drain_mode == TUN_RD_DRAIN_DEGRADE)
+                finish_degrade(r, r->drain_reason);
+            break;
+        }
+        if (ret == TUN_RD_DRAIN_PROGRESSED) {
+            uv_timer_stop(&r->retry);
+            r->state = TUN_RD_RUNNABLE;
+            if (uv_hrtime() >= deadline)
+                break;
+            continue;
+        }
+        if (ret < 0 && !is_transient(ret)) {
+            ring_drain_failed(r, ret);
+        } else {
+            /* A newly activated chain head can wait on an empty TUN with
+             * no CQE forthcoming.  Always retain a timed retry, even when
+             * the ring's readable poll handle is still active. */
+            r->state = TUN_RD_WAIT_RESOURCE;
+        }
+        break;
     }
     update_schedule(r);
 }
@@ -732,6 +815,18 @@ static void ring_step(tun_reader_t *r)
         return;
 
     ring_reap(r);
+    if (!r->reap_count && !r->submitted && (r->prep_count || r->free_count)) {
+        ret = ring_submit_slots(r);
+        if (ret < 0) {
+            if (is_transient(ret))
+                r->state = TUN_RD_WAIT_RESOURCE;
+            else
+                degrade(r, ret);
+            return;
+        }
+        ring_reap(r);
+    }
+
     if (r->reap_count) {
         ring_finish_reaped(r);
         if (r->drain_mode != TUN_RD_DRAIN_NONE ||
@@ -740,13 +835,10 @@ static void ring_step(tun_reader_t *r)
             return;
     }
 
-    if (r->prep_count ||
-        (r->free_count && r->submitted <= r->batch_max / 2u)) {
+    /* Finish a full delivery with a read armed before yielding, including
+     * the last pump step.  The slots were released by the callback above. */
+    if (!r->submitted && (r->prep_count || r->free_count)) {
         ret = ring_submit_slots(r);
-        if (ret > 0) {
-            r->state = TUN_RD_RUNNABLE;
-            return;
-        }
         if (ret < 0) {
             if (is_transient(ret))
                 r->state = TUN_RD_WAIT_RESOURCE;
@@ -756,17 +848,7 @@ static void ring_step(tun_reader_t *r)
         }
     }
 
-    ring_reap(r);
-    if (r->reap_count) {
-        ring_finish_reaped(r);
-        if (r->drain_mode != TUN_RD_DRAIN_NONE ||
-            r->backend != TUN_READER_BACKEND_IO_URING ||
-            r->state != TUN_RD_RUNNABLE)
-            return;
-    }
-
-    if (r->prep_count ||
-        (r->free_count && r->submitted <= r->batch_max / 2u))
+    if (io_uring_cq_ready(&r->ring))
         r->state = TUN_RD_RUNNABLE;
     else
         r->state = r->submitted ? TUN_RD_WAIT_CQ : TUN_RD_WAIT_RESOURCE;
@@ -848,6 +930,7 @@ static void ring_teardown(tun_reader_t *r)
         io_uring_queue_exit(&r->ring);
         r->ring_init = 0;
     }
+    discard_prepared(r);
 }
 
 #endif /* WGX_HAVE_LIBURING */
@@ -899,16 +982,15 @@ static void retry_cb(uv_timer_t *handle)
 
     if (r->state != TUN_RD_WAIT_RESOURCE)
         return;
-    if (r->retry_ms < TUN_READER_RETRY_MAX_MS)
-        r->retry_ms *= 2;
 #ifdef WGX_HAVE_LIBURING
     if (r->drain_mode != TUN_RD_DRAIN_NONE) {
-        if (!r->ring_active && r->ring_init) {
-            struct pollfd pfd = { .fd = r->ring.ring_fd, .events = POLLIN };
-            (void)poll(&pfd, 1, 0);
-        }
+        r->state = TUN_RD_RUNNABLE;
+        update_schedule(r);
+        return;
     }
 #endif
+    if (r->retry_ms < TUN_READER_RETRY_MAX_MS)
+        r->retry_ms *= 2;
     r->state = TUN_RD_RUNNABLE;
     update_schedule(r);
 }
@@ -1116,19 +1198,31 @@ int tun_reader_destroy(tun_reader_t *r)
             r->ring_active = 0;
         }
         for (;;) {
-            int ret = ring_drain_progress(r);
+            uint64_t now = uv_hrtime() / 1000000u;
+            int ret, timeout;
 
-            if (ret > 0)
+            if (now >= deadline) {
+                r->pumping = 0;
+                return -ETIMEDOUT;
+            }
+            ret = ring_drain_progress(r);
+            if (ret == TUN_RD_DRAIN_DONE)
                 break;
             if (ret < 0 && !is_transient(ret)) {
                 r->pumping = 0;
                 return ret;
             }
-            if (uv_hrtime() / 1000000u >= deadline) {
+            now = uv_hrtime() / 1000000u;
+            if (now >= deadline) {
                 r->pumping = 0;
                 return -ETIMEDOUT;
             }
-            ret = poll(&pfd, 1, 10);
+            if (ret == TUN_RD_DRAIN_PROGRESSED)
+                continue;
+            timeout = (int)(deadline - now);
+            if (timeout > (int)TUN_READER_RETRY_MS)
+                timeout = (int)TUN_READER_RETRY_MS;
+            ret = poll(&pfd, 1, timeout);
             if (ret < 0 && errno != EINTR) {
                 r->pumping = 0;
                 return -errno;

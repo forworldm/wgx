@@ -86,7 +86,11 @@ if(WGX_BUILD_TESTS)
     if(TARGET PkgConfig::LIBURING)
         target_compile_definitions(test_tun_reader PRIVATE WGX_HAVE_LIBURING=1)
         target_link_libraries(test_tun_reader PRIVATE PkgConfig::LIBURING)
-        target_link_options(test_tun_reader PRIVATE "-Wl,--wrap=io_uring_submit")
+        target_link_options(test_tun_reader PRIVATE
+            "-Wl,--wrap=io_uring_submit"
+            "-Wl,--wrap=io_uring_register"
+            "-Wl,--wrap=uv_hrtime"
+        )
     endif()
     add_test(NAME tun_reader COMMAND test_tun_reader)
 endif()

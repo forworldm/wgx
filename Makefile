@@ -57,6 +57,7 @@ ifeq ($(WITH_IO_URING),1)
 CPPFLAGS += -DWGX_HAVE_LIBURING=1 $(shell pkg-config --cflags liburing)
 LDLIBS += $(shell pkg-config --libs liburing)
 TEST_LDFLAGS += -Wl,--wrap=io_uring_submit
+TEST_READER_LDFLAGS += -Wl,--wrap=io_uring_register -Wl,--wrap=uv_hrtime
 endif
 
 .PHONY: all clean asan test
@@ -93,7 +94,7 @@ $(TEST_BIN): $(TEST_SRCS) $(SRCDIR)/tun_writer.h
 
 $(TEST_READER_BIN): $(TEST_READER_SRCS) $(SRCDIR)/tun_reader.h
 	@mkdir -p $(OBJDIR)
-	$(CC) $(TEST_CFLAGS) $(TEST_READER_SRCS) -o $@ $(TEST_LDFLAGS) -luv -lpthread $(LDLIBS)
+	$(CC) $(TEST_CFLAGS) $(TEST_READER_SRCS) -o $@ $(TEST_LDFLAGS) $(TEST_READER_LDFLAGS) -luv -lpthread $(LDLIBS)
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)
