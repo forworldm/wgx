@@ -31,10 +31,10 @@
 
 #define WG_UDP_SOCKET_BUFFER_SIZE (4 * 1024 * 1024)
 
-/* TUN read/write batching: up to 64 packets are posted or handed to the
- * kernel by one io_uring submission, and the write queue absorbs one burst
- * (receive burst + retransmits) while a batch is in flight. */
-#define TUN_READ_BATCH_MAX  64u
+/* Keep outbound TUN reads and UDP sends in 16-packet batches to limit
+ * bursts. Inbound TUN writes use batches of 64; the write queue absorbs
+ * receive bursts while a batch is in flight. */
+#define TUN_READ_BATCH_MAX  16u
 #define TUN_WRITE_BATCH_MAX 64u
 #define TUN_WRITE_QUEUE_LEN 256u
 #define WG_UDP_ASYNC_SEND_MAX WG_UDP_SEND_REQ_POOL_SIZE
